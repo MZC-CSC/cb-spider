@@ -12,6 +12,7 @@ package resources
 
 import (
 	"fmt"
+	"strconv"
 	"time"
 
 	call "github.com/cloud-barista/cb-spider/cloud-control-manager/cloud-driver/call-log"
@@ -196,7 +197,7 @@ func (h *TencentPublicIPHandler) DeletePublicIP(publicIPIID irs.IID) (bool, erro
 	req := tencentvpc.NewReleaseAddressesRequest()
 	req.AddressIds = []*string{common.StringPtr(systemId)}
 
-	_, err := h.VPCClient.ReleaseAddresses(req)
+	resp, err := h.VPCClient.ReleaseAddresses(req)
 	hiscallInfo.ElapsedTime = call.Elapsed(start)
 	if err != nil {
 		cblogger.Error(err)
@@ -205,12 +206,45 @@ func (h *TencentPublicIPHandler) DeletePublicIP(publicIPIID irs.IID) (bool, erro
 	}
 	LoggingInfo(hiscallInfo, start)
 
+	// ReleaseAddresses is asynchronous: wait for its task, then until the EIP is no longer listed.
+	if resp.Response != nil {
+		if err := h.waitTask(resp.Response.TaskId); err != nil {
+			cblogger.Error(err)
+			return false, err
+		}
+	}
+	if err := h.waitEipGone(systemId); err != nil {
+		cblogger.Error(err)
+		return false, err
+	}
+
 	return true, nil
+}
+
+// waitEipGone polls DescribeAddresses until the EIP is no longer listed.
+func (h *TencentPublicIPHandler) waitEipGone(addressId string) error {
+	return waitUntil("the release of the EIP "+addressId, deleteWaitTimeout, deleteWaitInterval, func() (bool, error) {
+		req := tencentvpc.NewDescribeAddressesRequest()
+		req.AddressIds = []*string{common.StringPtr(addressId)}
+		resp, err := h.VPCClient.DescribeAddresses(req)
+		if err != nil {
+			if isTencentNotFoundError(err) {
+				return true, nil
+			}
+			return false, err
+		}
+		if resp.Response == nil {
+			return false, fmt.Errorf("empty DescribeAddresses response")
+		}
+		return len(resp.Response.AddressSet) == 0, nil
+	})
 }
 
 // extractTencentPublicIPInfo converts a Tencent Address to irs.PublicIPInfo.
 // Fix 6: set OwnedNIC when NetworkInterfaceId is set (ENI-bound EIP), otherwise OwnedVM.
-//        Also set OwnedPrivateIP from PrivateAddressIp.
+//
+//	Also set OwnedPrivateIP from PrivateAddressIp.
+//
 // Fix 7: proper status mapping for all Tencent EIP statuses.
 func extractTencentPublicIPInfo(eip *tencentvpc.Address) irs.PublicIPInfo {
 	nameId := tencentEIPNameId(eip)
@@ -218,11 +252,13 @@ func extractTencentPublicIPInfo(eip *tencentvpc.Address) irs.PublicIPInfo {
 	// Fix 7: map all known Tencent EIP statuses
 	var status irs.PublicIPStatus
 	if eip.AddressStatus != nil {
+		// In-progress states keep the previous state until the task ends: BINDING is still Available
+		// and UNBINDING is still Associated, the same as how Tencent accepts the next operation.
 		switch *eip.AddressStatus {
-		case "BIND", "BINDING", "BIND_ENI":
+		case "BIND", "BIND_ENI", "UNBINDING":
 			status = irs.PublicIPAssociated
 		default:
-			// UNBIND, UNBINDING, OFFLINING, CREATING
+			// UNBIND, BINDING, OFFLINING, CREATING
 			status = irs.PublicIPAvailable
 		}
 	} else {
@@ -335,7 +371,7 @@ func (h *TencentPublicIPHandler) AssociatePublicIP(publicIPIID irs.IID, vmIID ir
 		req.InstanceId = common.StringPtr(instanceId)
 	}
 
-	_, err = h.VPCClient.AssociateAddress(req)
+	resp, err := h.VPCClient.AssociateAddress(req)
 	hiscallInfo.ElapsedTime = call.Elapsed(start)
 	if err != nil {
 		cblogger.Error(err)
@@ -344,7 +380,85 @@ func (h *TencentPublicIPHandler) AssociatePublicIP(publicIPIID irs.IID, vmIID ir
 	}
 	LoggingInfo(hiscallInfo, start)
 
+	// Wait for the async task itself: the EIP status can change before the task ends, and the next
+	// operation on the EIP is rejected with MutexTaskRunning until then.
+	if err := h.waitTask(resp.Response.TaskId); err != nil {
+		cblogger.Error(err)
+		return irs.PublicIPInfo{}, err
+	}
+
+	// Tencent AssociateAddress is async (BINDING): wait for BIND/BIND_ENI, otherwise a disassociate or
+	// delete right after it is rejected with AddressStatusNotPermit.
+	if err := h.waitEipStatus(info.IId.SystemId, "BIND", "BIND_ENI"); err != nil {
+		cblogger.Error(err)
+		return irs.PublicIPInfo{}, err
+	}
+
 	return h.GetPublicIP(publicIPIID)
+}
+
+// waitTask polls DescribeTaskResult until the async task ends (2s interval, 2 minutes).
+// A missing or non-numeric task ID is skipped (the status wait still applies).
+func (h *TencentPublicIPHandler) waitTask(taskId *string) error {
+	if taskId == nil || *taskId == "" {
+		return nil
+	}
+	id, err := strconv.ParseUint(*taskId, 10, 64)
+	if err != nil {
+		cblogger.Infof("skip waiting for the task: unexpected task ID %q", *taskId)
+		return nil
+	}
+	const interval = 2 * time.Second
+	const timeout = 2 * time.Minute
+	lastResult := ""
+	for deadline := time.Now().Add(timeout); ; {
+		req := tencentvpc.NewDescribeTaskResultRequest()
+		req.TaskId = common.Uint64Ptr(id)
+		resp, err := h.VPCClient.DescribeTaskResult(req)
+		if err != nil {
+			cblogger.Infof("failed to get the task %d result while waiting, retrying: %v", id, err)
+		} else if resp.Response != nil && resp.Response.Result != nil {
+			lastResult = *resp.Response.Result
+			switch lastResult {
+			case "SUCCESS":
+				return nil
+			case "FAILED":
+				return fmt.Errorf("the Tencent task %d failed", id)
+			}
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("the Tencent task %d is still %q after waiting %v", id, lastResult, timeout)
+		}
+		time.Sleep(interval)
+	}
+}
+
+// waitEipStatus polls the EIP until its AddressStatus is one of wantStatus (2s interval, 2 minutes).
+func (h *TencentPublicIPHandler) waitEipStatus(addressId string, wantStatus ...string) error {
+	const interval = 2 * time.Second
+	const timeout = 2 * time.Minute
+	lastStatus := ""
+	for deadline := time.Now().Add(timeout); ; {
+		req := tencentvpc.NewDescribeAddressesRequest()
+		req.AddressIds = []*string{common.StringPtr(addressId)}
+		resp, err := h.VPCClient.DescribeAddresses(req)
+		if err != nil {
+			cblogger.Infof("failed to get the EIP %s status while waiting, retrying: %v", addressId, err)
+		} else if resp.Response == nil || len(resp.Response.AddressSet) == 0 {
+			return fmt.Errorf("the EIP %s is not found while waiting for %v", addressId, wantStatus)
+		} else {
+			lastStatus = derefTencentStr(resp.Response.AddressSet[0].AddressStatus)
+			for _, want := range wantStatus {
+				if lastStatus == want {
+					return nil
+				}
+			}
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("the EIP %s is still %s after waiting %v for %v", addressId, lastStatus, timeout, wantStatus)
+		}
+		time.Sleep(interval)
+	}
 }
 
 // DisassociatePublicIP unbinds a Tencent EIP from a CVM instance.
@@ -363,7 +477,7 @@ func (h *TencentPublicIPHandler) DisassociatePublicIP(publicIPIID irs.IID) (bool
 	req := tencentvpc.NewDisassociateAddressRequest()
 	req.AddressId = common.StringPtr(info.IId.SystemId)
 
-	_, err = h.VPCClient.DisassociateAddress(req)
+	resp, err := h.VPCClient.DisassociateAddress(req)
 	hiscallInfo.ElapsedTime = call.Elapsed(start)
 	if err != nil {
 		cblogger.Error(err)
@@ -372,13 +486,17 @@ func (h *TencentPublicIPHandler) DisassociatePublicIP(publicIPIID irs.IID) (bool
 	}
 	LoggingInfo(hiscallInfo, start)
 
-	// Tencent DisassociateAddress is async — poll until the EIP reaches UNBIND (Available).
-	for i := 0; i < 30; i++ {
-		pollInfo, pollErr := h.GetPublicIP(publicIPIID)
-		if pollErr == nil && pollInfo.Status == irs.PublicIPAvailable {
-			return true, nil
-		}
-		time.Sleep(2 * time.Second)
+	// Wait for the async task itself: the EIP becomes UNBIND before the task ends, and a delete right
+	// after it is rejected with MutexTaskRunning until then.
+	if err := h.waitTask(resp.Response.TaskId); err != nil {
+		cblogger.Error(err)
+		return false, err
+	}
+
+	// Tencent DisassociateAddress is async (UNBINDING): wait for UNBIND.
+	if err := h.waitEipStatus(info.IId.SystemId, "UNBIND"); err != nil {
+		cblogger.Error(err)
+		return false, err
 	}
 	return true, nil
 }

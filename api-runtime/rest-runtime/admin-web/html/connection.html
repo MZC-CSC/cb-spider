@@ -2,6 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
+<script src="/spider/adminweb/static/js/task-box.js"></script>
 <title>Connection Management</title>
 <style>
     body {
@@ -123,6 +124,12 @@
     .refresh-button:active svg {
         transform: rotate(180deg);
     }
+    /* a CSP title row; the first one shown also holds the action buttons (see filterProvider) */
+    .provider-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+    }
     .fixed-action-buttons {
         display: flex;
         align-items: center;
@@ -137,7 +144,10 @@
         margin-left: 15px;        
     }
     .content {
-        margin-top: 70px; /* Adjusted height for the fixed header */
+        margin-top: 56px; /* right below the fixed header; set to its exact height by placeContentBelowHeader() */
+    }
+    .content > .provider-header:first-child h2 {
+        margin-top: 4px;
     }
     .checkbox-cell {
         width: 5%; /* Adjusted width for checkboxes */
@@ -226,16 +236,18 @@
         background-color: #f0f0f0;
         border-left: 4px solid #4A90E2;
     }
+    /* same as the "1st" button of the Region page */
     .first-button {
-        background-color: #f0f0f0;
-        border: 1px solid #ccc;
-        padding: 4px 8px;
-        cursor: pointer;
+        background-color: white;
+        border: 1px solid #ced4da;
         border-radius: 3px;
-        font-size: 12px;
+        padding: 1px 4px;
+        font-size: 10px;
+        height: 22px;
+        cursor: pointer;
     }
     .first-button:hover {
-        background-color: #e0e0e0;
+        background-color: #f2f2f2;
     }
     #providerFilterWrapper {
         display: flex;
@@ -291,6 +303,24 @@
         color: #666;
         font-weight: bold;
     }
+    .multi-select-button {
+        background-color: #0645AD;
+        color: #fff;
+        border: none;
+        border-radius: 3px;
+        padding: 5px 10px;
+        cursor: pointer;
+    }
+    .multi-select-button:hover {
+        background-color: #04379e;
+    }
+    /* A dialog taller than the window (ex: zoomed in) scrolls inside it, so its buttons stay reachable
+       (same as the multi-connection pages). */
+    .overlay-content, .add-tag-overlay-content, .add-subnet-tag-overlay-content,
+    .tag-overlay-content, .overlay-content-new-nodegroup {
+        max-height: 90vh;
+        overflow-y: auto;
+    }
 </style>
 <script>
     // Basic Auth credentials from server
@@ -339,7 +369,7 @@
             .then(data => {
                 console.log('Response Data:', data);
                 if (data.Result === "true") {
-                    location.reload();
+                    refreshConnections();
                 } else {
                     alert("Failed to delete connection");
                 }
@@ -357,7 +387,8 @@
             return;
         }
 
-        if (!confirm("Are you sure you want to delete the selected connections?")) {
+        const names = Array.from(checkboxes).map(checkbox => checkbox.value).join('\n  - ');
+        if (!confirm(`Are you sure you want to delete the selected ${checkboxes.length} connection(s)?\n\n  - ${names}`)) {
             return;
         }
 
@@ -382,16 +413,30 @@
                         return;
                     }
                 }
-                // Reload with original provider filter
-                const reloadUrl = (originalProviderFilter && originalProviderFilter !== 'All') ? 
-                    `${window.location.pathname}?provider=${encodeURIComponent(originalProviderFilter)}` : 
-                    window.location.pathname;
-                window.location.href = reloadUrl;
+                // refresh the list in place (keeps the provider filter)
+                refreshConnections();
             })
             .catch(error => {
                 alert("Error deleting connections");
                 console.error('Error:', error);
             });
+    }
+
+    // Select the first connection of each CSP shown (e.g. as multi-connection targets), the others
+    // unselected; when they all are already selected, unselect them (same as "1st" of Add Region Info).
+    function selectFirstPerProvider() {
+        const tables = Array.from(document.querySelectorAll('table[id^="table-"]'))
+            .filter(table => table.style.display !== 'none');
+        const firsts = tables.map(table => table.querySelector('input[name="deleteCheckbox"]')).filter(Boolean);
+        const allFirstSelected = firsts.length > 0 && firsts.every(checkbox => checkbox.checked);
+
+        tables.forEach(table => {
+            table.querySelectorAll('input[name="deleteCheckbox"]').forEach((checkbox, index) => {
+                checkbox.checked = index === 0 ? !allFirstSelected : false;
+            });
+        });
+        document.querySelectorAll('.fixed-action-buttons input[type="checkbox"], table[id^="table-"] th input[type="checkbox"]')
+            .forEach(checkbox => { checkbox.checked = false; });
     }
 
     function toggleSelectAll(source) {
@@ -411,6 +456,24 @@
                 checkbox.checked = source.checked;
             }
         }
+    }
+
+    function applyMultiConnectionSelection() {
+        const checkboxes = document.querySelectorAll('input[name="deleteCheckbox"]:checked');
+        if (checkboxes.length === 0) {
+            alert('Please select at least one connection for multi-connection management.');
+            return;
+        }
+
+        const connections = Array.from(checkboxes).map(checkbox => ({
+            ConfigName: checkbox.value,
+            ProviderName: checkbox.dataset.provider,
+            RegionName: checkbox.dataset.region
+        }));
+
+        window.parent.postMessage({ type: 'setMultiConnections', connections: connections }, '*');
+
+        alert(`${connections.length} connection(s) set for multi-connection management.\n\nOpen VPC/Subnet, SecurityGroup, KeyPair, VM, Disk, MyImage, NLB, Cluster, S3 or RDBMS (more resources coming soon) from the left menu to manage them together.`);
     }
 
     function validateForm() {
@@ -896,10 +959,68 @@
             }
         });
 
+        // the action buttons stay at the right of the first CSP title shown
+        var actionButtons = document.querySelector('.fixed-action-buttons');
+        var firstTitle = Array.from(titles).find(function(title) { return title.style.display !== 'none'; });
+        if (actionButtons && firstTitle) firstTitle.parentElement.appendChild(actionButtons);
+
         // Uncheck all checkboxes when the filter changes
         uncheckAllCheckboxes();
         // Uncheck the main delete checkbox
         document.querySelector('.fixed-action-buttons input[type="checkbox"]').checked = false;
+    }
+
+    // Refresh the list without reloading the page (no flicker): the page is fetched in the background and
+    // only the list (.content) and the CSP filter options are replaced. The CSP filter, the checked
+    // connections and the scroll position are kept.
+    let refreshingConnections = false;
+    function refreshConnections() {
+        if (refreshingConnections) return;
+        refreshingConnections = true;
+        const button = document.querySelector('.refresh-button');
+        if (button) button.disabled = true;
+        const filter = document.getElementById('providerFilter');
+        const selectedProvider = filter ? filter.value : 'All';
+        const checked = new Set(Array.from(document.querySelectorAll('input[name="deleteCheckbox"]:checked')).map(cb => cb.value));
+        const scrollY = window.scrollY;
+        // the list may not change visibly: a progress box shows that it was refreshed
+        // (an exception to "boxes only for CSP requests")
+        const box = window.taskBox ? window.taskBox('refresh', 'Refreshing connections…', { timer: true }) : null;
+
+        fetch(window.location.pathname, { cache: 'no-store' })
+            .then(response => {
+                if (!response.ok) throw new Error(`HTTP ${response.status}`);
+                return response.text();
+            })
+            .then(html => {
+                const fresh = new DOMParser().parseFromString(html, 'text/html');
+                const freshContent = fresh.querySelector('.content');
+                const content = document.querySelector('.content');
+                if (!freshContent || !content) throw new Error('unexpected page content');
+                content.innerHTML = freshContent.innerHTML;
+
+                const freshFilter = fresh.getElementById('providerFilter');
+                if (filter && freshFilter) {
+                    filter.innerHTML = freshFilter.innerHTML;
+                    filter.value = Array.from(filter.options).some(o => o.value === selectedProvider) ? selectedProvider : 'All';
+                    if (filter.value !== 'All') filterProvider();
+                }
+                document.querySelectorAll('input[name="deleteCheckbox"]').forEach(cb => {
+                    cb.checked = checked.has(cb.value);
+                });
+                window.scrollTo(0, scrollY);
+                const count = document.querySelectorAll('input[name="deleteCheckbox"]').length;
+                if (box) box.finish(true, `Refreshed connections (${count})`);
+            })
+            .catch(error => {
+                console.error('Refresh failed:', error);
+                if (box) box.finish(false, 'Refresh connections failed');
+                location.reload();   // fall back to a full reload
+            })
+            .finally(() => {
+                refreshingConnections = false;
+                if (button) button.disabled = false;
+            });
     }
 
     function uncheckAllCheckboxes() {
@@ -923,6 +1044,19 @@
 
     // Initialize page based on URL parameters
     document.addEventListener('DOMContentLoaded', (event) => {
+        // check the connections of the current multi-connection selection, so it can be changed and applied again
+        try {
+            const multi = JSON.parse(sessionStorage.getItem('multiConnections') || 'null');
+            if (Array.isArray(multi) && multi.length > 1) {
+                const names = new Set(multi.map(conn => conn.ConfigName));
+                document.querySelectorAll('input[name="deleteCheckbox"]').forEach(checkbox => {
+                    checkbox.checked = names.has(checkbox.value);
+                });
+            }
+        } catch (e) {
+            // ignore malformed sessionStorage content
+        }
+
         // Read URL parameter and set the provider filter
         const urlParams = new URLSearchParams(window.location.search);
         const providerParam = urlParams.get('provider');
@@ -966,7 +1100,7 @@
                 </div>
             </h1>
         </div>
-        <button type="button" class="refresh-button" onclick="parent.postMessage({ type: 'showProgressBar' }, '*'); location.reload();" title="Refresh">
+        <button type="button" class="refresh-button" onclick="refreshConnections()" title="Refresh">
             <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
                 <path d="M21 12a9 9 0 1 1-2.64-6.36"></path>
                 <polyline points="21 3 21 9 15 9"></polyline>
@@ -977,20 +1111,24 @@
     <div class="content">
         {{range $i, $provider := .Providers}}
         {{if eq $i 0}}
-        <div style="display: flex; align-items: center; justify-content: space-between;">
+        <div class="provider-header">
             <div class="provider-title" id="title-{{$provider}}">
                 <h2>{{$provider}}</h2>
                 <button class="add-button" onclick="showOverlay('{{$provider}}')">+</button>
             </div>
             <div class="fixed-action-buttons">
-                <input type="checkbox" onclick="toggleSelectAll(this)">
+                <button class="first-button" type="button" onclick="selectFirstPerProvider()" title="Select (or unselect) the first connection of each CSP">1st</button>
+                <input type="checkbox" onclick="toggleSelectAll(this)" style="margin-left: 10px;">
                 <button onclick="deleteSelectedConnections()">Delete</button>
+                <button class="multi-select-button" onclick="applyMultiConnectionSelection()" title="Use the selected connections for multi-connection management">Multi-Connection &#9656;</button>
             </div>
         </div>
         {{else}}
-        <div class="provider-title" id="title-{{$provider}}">
-            <h2>{{$provider}}</h2>
-            <button class="add-button" onclick="showOverlay('{{$provider}}')">+</button>
+        <div class="provider-header">
+            <div class="provider-title" id="title-{{$provider}}">
+                <h2>{{$provider}}</h2>
+                <button class="add-button" onclick="showOverlay('{{$provider}}')">+</button>
+            </div>
         </div>
         {{end}}
         <table id="table-{{$provider}}">
@@ -1019,7 +1157,7 @@
                     <td>{{$config.CredentialName}}</td>
                     <td>{{$config.RegionName}} : <span class="highlight-pastel-blue">{{index $.Regions $config.RegionName}}</span></td>
                     <td class="checkbox-cell">
-                        <input type="checkbox" name="deleteCheckbox" value="{{$config.ConfigName}}">
+                        <input type="checkbox" name="deleteCheckbox" value="{{$config.ConfigName}}" data-provider="{{$provider}}" data-region="{{index $.Regions $config.RegionName}}">
                     </td>
                 </tr>
                 {{end}}
@@ -1084,5 +1222,17 @@
         </div>
     </div>
 
+    <script>
+        // keep the list right below the fixed header (its height changes with wrapping / window width)
+        (function placeContentBelowHeader() {
+            const header = document.querySelector('.fixed-header');
+            const content = document.querySelector('.content');
+            if (!header || !content) return;
+            const place = () => { content.style.marginTop = (header.getBoundingClientRect().bottom + 12) + 'px'; };
+            if (typeof ResizeObserver === 'function') new ResizeObserver(place).observe(header);
+            window.addEventListener('resize', place);
+            place();
+        })();
+    </script>
 </body>
 </html>

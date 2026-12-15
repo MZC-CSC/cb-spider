@@ -111,7 +111,11 @@ func (vmHandler *IbmVMHandler) StartVM(vmReqInfo irs.VMReqInfo) (irs.VMInfo, err
 	}
 	// 1-3. cloud-init data set
 	var userData string
-	if isWindows {
+	if vmReqInfo.SkipDefaultUserSetup {
+		// No CB-Spider script (no cb-user template, no Windows password script): the VM keeps
+		// the image's native account; the KeyPair is injected natively. UserData as-is (may be empty).
+		userData = vmReqInfo.UserData
+	} else if isWindows {
 		userId := vmReqInfo.VMUserId
 		if userId == "" {
 			userId = "Administrator"
@@ -123,6 +127,9 @@ func (vmHandler *IbmVMHandler) StartVM(vmReqInfo irs.VMReqInfo) (irs.VMInfo, err
 		}
 
 		userData = fmt.Sprintf("#ps1_sysnative\nnet user \"%s\" \"%s\"", userId, vmReqInfo.VMUserPasswd)
+	} else if vmReqInfo.UserData != "" {
+		// the user's script replaces the cb-user template (the template is not needed)
+		userData = vmReqInfo.UserData
 	} else {
 		rootPath := os.Getenv("CBSPIDER_ROOT")
 		fileDataCloudInit, err := ioutil.ReadFile(rootPath + CBCloudInitFilePath)
@@ -135,9 +142,10 @@ func (vmHandler *IbmVMHandler) StartVM(vmReqInfo irs.VMReqInfo) (irs.VMInfo, err
 		userData = string(fileDataCloudInit)
 		userData = strings.ReplaceAll(userData, "{{username}}", CBDefaultVmUserName)
 		userData = strings.ReplaceAll(userData, "{{public_key}}", *key.PublicKey)
-		if vmReqInfo.UserData != "" {
-			userData = vmReqInfo.UserData
-		}
+	}
+	var userDataPtr *string // nil: no user data (only possible with SkipDefaultUserSetup)
+	if userData != "" {
+		userDataPtr = &userData
 	}
 
 	// 2.Create VM
@@ -251,7 +259,7 @@ func (vmHandler *IbmVMHandler) StartVM(vmReqInfo irs.VMReqInfo) (irs.VMInfo, err
 			VPC: &vpcv1.VPCIdentity{
 				ID: &vpcID,
 			},
-			UserData: &userData,
+			UserData: userDataPtr,
 		})
 	} else {
 		instancePrototype := &vpcv1.InstancePrototype{
@@ -280,7 +288,7 @@ func (vmHandler *IbmVMHandler) StartVM(vmReqInfo irs.VMReqInfo) (irs.VMInfo, err
 			VPC: &vpcv1.VPCIdentity{
 				ID: &vpcID,
 			},
-			UserData:          &userData,
+			UserData:          userDataPtr,
 			VolumeAttachments: existingDataVolumeAttachments,
 		}
 
@@ -1002,7 +1010,6 @@ func getRawInstance(vmIID irs.IID, vpcService *vpcv1.VpcV1, ctx context.Context)
 				}
 				instances, _, err = vpcService.ListInstancesWithContext(ctx, listInstanceOptionsNext)
 				if err != nil {
-					// LoggingError(hiscallInfo, err)
 					return vpcv1.Instance{}, err
 					//break
 				}
@@ -1031,8 +1038,6 @@ func getSuspendVMCheck(status string) error {
 		return errors.New(fmt.Sprintf("can't ReBoot VM when your VM Status is %s", status))
 	case "deleting":
 		return errors.New("can't ReBoot VM when your VM Status is Terminating")
-	//case "starting":
-	//	return errors.New("can't ReBoot VM when your VM Status is Creating ")
 	case "":
 		return errors.New("can't ReBoot VM when your VM Status is NotExist")
 	default:
@@ -1049,8 +1054,6 @@ func getResumeVMCheck(status string) error {
 		return errors.New(fmt.Sprintf("can't ReBoot VM when your VM Status is %s", status))
 	case "deleting":
 		return errors.New("can't ReBoot VM when your VM Status is Terminating")
-	//case "starting":
-	//	return errors.New("can't ReBoot VM when your VM Status is Creating ")
 	case "":
 		return errors.New("can't ReBoot VM when your VM Status is NotExist")
 	default:
@@ -1063,8 +1066,6 @@ func getRebootCheck(status string) error {
 		return nil
 	case "deleting":
 		return errors.New("can't ReBoot VM when your VM Status is Terminating")
-	//case "starting":
-	//	return errors.New("can't ReBoot VM when your VM Status is Creating")
 	case "":
 		return errors.New("can't ReBoot VM when your VM Status is NotExist")
 	default:
@@ -1088,7 +1089,7 @@ func convertInstanceStatus(status string) (irs.VMStatus, error) {
 		return irs.Terminating, nil
 	case "running":
 		return irs.Running, nil
-	// TODO: starting and Creating 구분 못함.
+	// TODO: cannot distinguish starting from Creating.
 	case "starting":
 		return irs.Resuming, nil
 	case "":
@@ -1182,7 +1183,7 @@ type vmNetworkInfo struct {
 
 // getBootVolumeInfo fetches the boot volume once; size, profile and OS are all read from it.
 func (vmHandler *IbmVMHandler) getBootVolumeInfo(instance vpcv1.Instance) *vpcv1.Volume {
-	if instance.BootVolumeAttachment == nil || instance.BootVolumeAttachment.Volume.ID == nil {
+	if instance.BootVolumeAttachment == nil || instance.BootVolumeAttachment.Volume == nil || instance.BootVolumeAttachment.Volume.ID == nil {
 		return nil
 	}
 	rawVolume, err := getRawVolume(irs.IID{SystemId: *instance.BootVolumeAttachment.Volume.ID}, vmHandler.VpcService, vmHandler.Ctx)
@@ -1333,11 +1334,23 @@ func (vmHandler *IbmVMHandler) getNetworkInfo(instance vpcv1.Instance) vmNetwork
 }
 
 func (vmHandler *IbmVMHandler) setVmInfo(instance vpcv1.Instance) (irs.VMInfo, error) {
+	// Volume is absent until the volume is provisioned (e.g. a pending instance or a new attachment)
+	bootVolumeID := ""
+	if instance.BootVolumeAttachment != nil && instance.BootVolumeAttachment.Volume != nil && instance.BootVolumeAttachment.Volume.ID != nil {
+		bootVolumeID = *instance.BootVolumeAttachment.Volume.ID
+	}
 	var dataDiskIIDs []irs.IID
 	for _, rawDataDisk := range instance.VolumeAttachments {
-		if *rawDataDisk.Volume.ID != *instance.BootVolumeAttachment.Volume.ID {
+		if rawDataDisk.Volume == nil || rawDataDisk.Volume.ID == nil {
+			continue
+		}
+		if *rawDataDisk.Volume.ID != bootVolumeID {
+			name := ""
+			if rawDataDisk.Volume.Name != nil {
+				name = *rawDataDisk.Volume.Name
+			}
 			dataDiskIIDs = append(dataDiskIIDs, irs.IID{
-				NameId:   *rawDataDisk.Volume.Name,
+				NameId:   name,
 				SystemId: *rawDataDisk.Volume.ID,
 			})
 		}
@@ -1360,10 +1373,6 @@ func (vmHandler *IbmVMHandler) setVmInfo(instance vpcv1.Instance) (irs.VMInfo, e
 		SubnetIID: irs.IID{
 			NameId:   *instance.PrimaryNetworkInterface.Subnet.Name,
 			SystemId: *instance.PrimaryNetworkInterface.Subnet.ID,
-		},
-		ImageIId: irs.IID{
-			NameId:   *instance.Image.Name,
-			SystemId: *instance.Image.ID,
 		},
 		PrivateIP:      *instance.PrimaryNetworkInterface.PrimaryIP.Address,
 		VMUserId:       CBDefaultVmUserName,
@@ -1418,8 +1427,15 @@ func (vmHandler *IbmVMHandler) setVmInfo(instance vpcv1.Instance) (irs.VMInfo, e
 	}
 
 	vmInfo.RootDiskType = "general-purpose"
-	if instance.BootVolumeAttachment != nil && instance.BootVolumeAttachment.Volume.ID != nil {
-		vmInfo.VMBootDisk = *instance.BootVolumeAttachment.Volume.ID
+	if bootVolumeID != "" {
+		vmInfo.VMBootDisk = bootVolumeID
+	}
+	// Image is absent for an instance not provisioned from an image (e.g. booted from a volume)
+	if instance.Image != nil && instance.Image.ID != nil {
+		vmInfo.ImageIId = irs.IID{NameId: *instance.Image.ID, SystemId: *instance.Image.ID}
+		if instance.Image.Name != nil {
+			vmInfo.ImageIId.NameId = *instance.Image.Name
+		}
 	}
 	if bootVolume != nil {
 		if bootVolume.Capacity != nil {

@@ -278,8 +278,6 @@ func (vpcHandler *KTVpcVPCHandler) RemoveSubnet(vpcIID irs.IID, subnetIID irs.II
 
 func (vpcHandler *KTVpcVPCHandler) mappingVpcInfo(nvpc *networks.VPC) (*irs.VPCInfo, error) {
 	cblogger.Info("KT Cloud VPC driver: called mappingVpcInfo()!!")
-	// cblogger.Info("\n### KTCloud VPC")
-	// spew.Dump(nvpc)
 
 	if strings.EqualFold(nvpc.VpcID, "") {
 		newErr := fmt.Errorf("Invalid VPC Info!!")
@@ -308,18 +306,15 @@ func (vpcHandler *KTVpcVPCHandler) mappingVpcInfo(nvpc *networks.VPC) (*irs.VPCI
 	// Get Subnet info list
 	var subnetInfoList []irs.SubnetInfo
 	for _, subnet := range subnets {
-		// if !strings.EqualFold(subnet.RefName, "Private") && !strings.EqualFold(subnet.RefName, "DMZ") && !strings.EqualFold(subnet.RefName, "external") {
-		// $$$ When apply filtering
 		subnetInfo := vpcHandler.mappingSubnetInfo(*subnet)
 		subnetInfoList = append(subnetInfoList, *subnetInfo)
-		// }
 	}
 	vpcInfo.SubnetInfoList = subnetInfoList
 	return &vpcInfo, nil
 }
 
 func (vpcHandler *KTVpcVPCHandler) mappingSubnetInfo(subnet subnets.Subnet) *irs.SubnetInfo {
-	cblogger.Info("KT Cloud VPC driver: called mappingSubnetInfo()!!")
+	cblogger.Debug("KT Cloud VPC driver: called mappingSubnetInfo()!!")
 
 	subnetInfo := irs.SubnetInfo{
 		IId: irs.IID{
@@ -379,9 +374,6 @@ func (vpcHandler *KTVpcVPCHandler) createSubnet(subnetReqInfo *irs.SubnetInfo) (
 		IsCustom: true,                     // Required
 		Detail:   detailTierInfo,
 	}
-	// cblogger.Info("\n### Subnet createOpts : ")
-	// spew.Dump(createOpts)
-	// cblogger.Info("\n")
 
 	start := call.Start()
 	result, err := subnets.Create(vpcHandler.NetworkClient, createOpts).ExtractCreate()
@@ -399,8 +391,8 @@ func (vpcHandler *KTVpcVPCHandler) createSubnet(subnetReqInfo *irs.SubnetInfo) (
 		return "", newErr
 	} else {
 		cblogger.Info("\n### Waiting for Creating the Subnet!! Subnet NetworkId: %s", result.Data.NetworkID)
-		vpcHandler.waitForSubnetActive(result.Data.NetworkID)
-		if err != nil {
+		// use the wait result (it used to be ignored, and a stale nil err was checked instead)
+		if err := vpcHandler.waitForSubnetActive(result.Data.NetworkID); err != nil {
 			newErr := fmt.Errorf("Failed to wait for the subnet creation: %v", err)
 			cblogger.Error(newErr.Error())
 			loggingError(callLogInfo, newErr)
@@ -1081,27 +1073,19 @@ func (vpcHandler *KTVpcVPCHandler) isSubnetDeleted(networkId string) (bool, erro
 	return true, nil
 }
 
-// waitForSubnetDeletion waits for a subnet to be deleted.
+// waitForSubnetDeletion waits until the subnet is no longer listed.
+// Tier deletion is asynchronous and can take minutes. A list error is not treated as deleted;
+// a few transient list errors in a row are tolerated, then it fails.
 func (vpcHandler *KTVpcVPCHandler) waitForSubnetDeletion(networkId string) error {
 	cblogger.Info("KT Cloud VPC driver: called waitForSubnetDeletion()!!")
 
-	// Tier deletion is asynchronous and can take minutes
-	maxAttempts := 60
-	delaySeconds := 5
-
-	for attempt := 1; attempt <= maxAttempts; attempt++ {
+	return waitUntilGone(5*time.Minute, 5*time.Second, func() (bool, error) {
 		deleted, err := vpcHandler.isSubnetDeleted(networkId)
-		if err != nil {
-			cblogger.Warnf("Error checking subnet deletion (attempt %d/%d): %v", attempt, maxAttempts, err)
-		} else if deleted {
-			cblogger.Infof("Subnet [%s] has been deleted", networkId)
-			return nil
-		} else {
-			cblogger.Infof("Subnet [%s] is still being deleted (attempt %d/%d)", networkId, attempt, maxAttempts)
+		if err == nil && !deleted {
+			cblogger.Infof("Subnet [%s] is still being deleted", networkId)
 		}
-		time.Sleep(time.Duration(delaySeconds) * time.Second)
-	}
-	return fmt.Errorf("maximum number of attempts (%d) exceeded waiting for subnet [%s] to be deleted", maxAttempts, networkId)
+		return deleted, err
+	})
 }
 
 // getSubnet retrieves detailed information about a specific subnet by its IID

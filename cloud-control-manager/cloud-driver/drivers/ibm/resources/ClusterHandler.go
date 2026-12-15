@@ -450,6 +450,7 @@ func (ic *IbmClusterHandler) ListCluster() ([]*irs.ClusterInfo, error) {
 	}
 
 	var wait sync.WaitGroup
+	var retMutex sync.Mutex // guards ret: the goroutines below append to it concurrently
 	wait.Add(len(clusterList))
 	var ret []*irs.ClusterInfo
 	for _, cluster := range clusterList {
@@ -457,7 +458,9 @@ func (ic *IbmClusterHandler) ListCluster() ([]*irs.ClusterInfo, error) {
 			defer wait.Done()
 			irsCluster, getIrsClusterErr := ic.GetCluster(irs.IID{SystemId: *cluster.ID})
 			if getIrsClusterErr == nil {
+				retMutex.Lock()
 				ret = append(ret, &irsCluster)
+				retMutex.Unlock()
 			}
 		}()
 	}
@@ -537,7 +540,17 @@ func (ic *IbmClusterHandler) GetCluster(clusterIID irs.IID) (irs.ClusterInfo, er
 	}
 
 	for _, rawCluster := range *rawClusters {
-		if rawCluster.Id == clusterIID.SystemId || rawCluster.Name == clusterIID.NameId {
+		// Compare only the IDs that were given: an empty NameId must not match an empty Name.
+		if (clusterIID.SystemId != "" && rawCluster.Id == clusterIID.SystemId) ||
+			(clusterIID.NameId != "" && rawCluster.Name == clusterIID.NameId) {
+			// IKS keeps a removed cluster readable with state "deleted" until it is cleared
+			// from the dashboard. Report it as not found, so that the delete flow ends
+			// right away and ListCluster leaves it out.
+			if strings.EqualFold(rawCluster.State, clusterStateDeleted) {
+				notFoundErr := fmt.Errorf("failed to get cluster: cluster '%s' not found (state: %s)", cluster, rawCluster.State)
+				LoggingError(hiscallInfo, notFoundErr)
+				return irs.ClusterInfo{}, notFoundErr
+			}
 			ret, getClusterInfoErr := ic.setClusterInfo(rawCluster)
 			if getClusterInfoErr != nil {
 				cblogger.Error(getClusterInfoErr)
@@ -549,8 +562,9 @@ func (ic *IbmClusterHandler) GetCluster(clusterIID irs.IID) (irs.ClusterInfo, er
 		}
 	}
 
-	LoggingInfo(hiscallInfo, start)
-	return irs.ClusterInfo{}, nil
+	notFoundErr := fmt.Errorf("failed to get cluster: cluster '%s' not found", cluster)
+	LoggingError(hiscallInfo, notFoundErr)
+	return irs.ClusterInfo{}, notFoundErr
 }
 
 // GenerateClusterToken generates a token for cluster authentication
@@ -892,13 +906,13 @@ func (ic *IbmClusterHandler) AddNodeGroup(clusterIID irs.IID, nodeGroupReqInfo i
 			NameId:   RetrieveUnableErr,
 			SystemId: RetrieveUnableErr,
 		},
-		OnAutoScaling:            nodeGroupReqInfo.OnAutoScaling,
+		OnAutoScaling:   nodeGroupReqInfo.OnAutoScaling,
 		DesiredNodeSize: int(*newNodeGroup.WorkerCount),
 		MinNodeSize:     minNodeSize,
 		MaxNodeSize:     maxNodeSize,
 		Status:          ic.getNodeGroupStatusFromString(*newNodeGroup.Lifecycle.DesiredState),
-		Nodes:                    nodesIID,
-		KeyValueList:             nil,
+		Nodes:           nodesIID,
+		KeyValueList:    nil,
 	}, nil
 }
 
@@ -1142,9 +1156,9 @@ func (ic *IbmClusterHandler) ChangeNodeGroupScaling(clusterIID irs.IID, nodeGrou
 				workerPoolAutoscalerConfigs[i].MaxSize = MaxNodeSize
 			}
 			newNodeGroupInfo = append(newNodeGroupInfo, irs.NodeGroupInfo{
-				IId:                      irs.IID{NameId: workerPoolAutoscalerConfigs[i].Name},
-				OnAutoScaling:            workerPoolAutoscalerConfigs[i].Enabled,
-				MinNodeSize:              workerPoolAutoscalerConfigs[i].MinSize,
+				IId:           irs.IID{NameId: workerPoolAutoscalerConfigs[i].Name},
+				OnAutoScaling: workerPoolAutoscalerConfigs[i].Enabled,
+				MinNodeSize:   workerPoolAutoscalerConfigs[i].MinSize,
 				MaxNodeSize:   workerPoolAutoscalerConfigs[i].MaxSize,
 			})
 		}
@@ -1206,13 +1220,13 @@ func (ic *IbmClusterHandler) ChangeNodeGroupScaling(clusterIID irs.IID, nodeGrou
 			NameId:   RetrieveUnableErr,
 			SystemId: RetrieveUnableErr,
 		},
-		OnAutoScaling:            newNodeGroupInfo[changedNodeGroupIndex].OnAutoScaling,
+		OnAutoScaling:   newNodeGroupInfo[changedNodeGroupIndex].OnAutoScaling,
 		DesiredNodeSize: getIBMWorkerPoolSize(*targetNodeGroup),
 		MinNodeSize:     newNodeGroupInfo[changedNodeGroupIndex].MinNodeSize,
 		MaxNodeSize:     newNodeGroupInfo[changedNodeGroupIndex].MaxNodeSize,
 		Status:          ic.getNodeGroupStatusFromString(targetNodeGroup.Lifecycle.DesiredState),
-		Nodes:                    nodesIID,
-		KeyValueList:             nil,
+		Nodes:           nodesIID,
+		KeyValueList:    nil,
 	}, nil
 }
 
@@ -1222,10 +1236,10 @@ func (ic *IbmClusterHandler) RemoveNodeGroup(clusterIID irs.IID, nodeGroupIID ir
 
 	// validation
 	if clusterIID.SystemId == "" && clusterIID.NameId == "" {
-		return false, errors.New("Failed to Set Node Group Auto Scaling. err = Invalid Cluster IID")
+		return false, errors.New("failed to remove node group: invalid cluster IID")
 	}
 	if nodeGroupIID.SystemId == "" && nodeGroupIID.NameId == "" {
-		return false, errors.New("Failed to Set Node Group Auto Scaling. err = Invalid Node Group IID")
+		return false, errors.New("failed to remove node group: invalid node group IID")
 	}
 
 	// get resource group id
@@ -1260,12 +1274,12 @@ func (ic *IbmClusterHandler) RemoveNodeGroup(clusterIID irs.IID, nodeGroupIID ir
 		return false, errors.New(fmt.Sprintf("Failed to Remove Node Group. err = %s", getNodeGroupsErr))
 	}
 
-	var targetNodeGroup *kubernetesserviceapiv1.GetWorkerPoolsDetailResponse
-	for _, nodeGroup := range *nodeGroups {
-		if nodeGroup.Id == nodeGroupIID.SystemId || nodeGroup.PoolName == nodeGroupIID.NameId {
-			targetNodeGroup = &nodeGroup
-			break
-		}
+	targetNodeGroup := findIbmWorkerPool(nodeGroups, nodeGroupIID)
+	if targetNodeGroup == nil {
+		notFoundErr := fmt.Errorf("failed to remove node group: node group %s not found in cluster %s", nodeGroupIdentifier(nodeGroupIID), irsCluster.IId.NameId)
+		cblogger.Error(notFoundErr)
+		LoggingError(hiscallInfo, notFoundErr)
+		return false, notFoundErr
 	}
 
 	_, removeErr := ic.ClusterService.RemoveWorkerPoolWithContext(ic.Ctx, &kubernetesserviceapiv1.RemoveWorkerPoolOptions{
@@ -1282,6 +1296,32 @@ func (ic *IbmClusterHandler) RemoveNodeGroup(clusterIID irs.IID, nodeGroupIID ir
 	LoggingInfo(hiscallInfo, start)
 
 	return true, nil
+}
+
+// findIbmWorkerPool returns the worker pool of the node group: by its SystemId (the pool ID) when it is
+// set, otherwise by its NameId (the pool name). It returns nil when the pool is not in the list.
+func findIbmWorkerPool(pools *[]kubernetesserviceapiv1.GetWorkerPoolsDetailResponse, nodeGroupIID irs.IID) *kubernetesserviceapiv1.GetWorkerPoolsDetailResponse {
+	if pools == nil {
+		return nil
+	}
+	for i := range *pools {
+		pool := &(*pools)[i]
+		if nodeGroupIID.SystemId != "" {
+			if pool.Id == nodeGroupIID.SystemId {
+				return pool
+			}
+		} else if pool.PoolName == nodeGroupIID.NameId {
+			return pool
+		}
+	}
+	return nil
+}
+
+func nodeGroupIdentifier(nodeGroupIID irs.IID) string {
+	if nodeGroupIID.SystemId != "" {
+		return nodeGroupIID.SystemId
+	}
+	return nodeGroupIID.NameId
 }
 
 func (ic *IbmClusterHandler) UpgradeCluster(clusterIID irs.IID, newVersion string) (irs.ClusterInfo, error) {
@@ -1657,6 +1697,15 @@ func (ic *IbmClusterHandler) getClusterIID(clusterIID irs.IID) (irs.IID, error) 
 	}, nil
 }
 
+// IKS cluster states that the delete flow depends on.
+// https://cloud.ibm.com/docs/containers?topic=containers-cluster-states-reference
+const (
+	clusterStateAborted      = "aborted"       // deletion requested before the master was deployed
+	clusterStateDeleting     = "deleting"      // master and workers are being deleted
+	clusterStateDeleted      = "deleted"       // deleted, but not yet removed from the dashboard
+	clusterStateDeleteFailed = "delete_failed" // the deletion failed; the cluster stays as it is
+)
+
 func (ic *IbmClusterHandler) getClusterStatusFromString(clusterStatus string) irs.ClusterStatus {
 	switch strings.ToLower(clusterStatus) {
 	case "requested", "deploying", "pending":
@@ -1665,11 +1714,23 @@ func (ic *IbmClusterHandler) getClusterStatusFromString(clusterStatus string) ir
 		return irs.ClusterActive
 	case "updating":
 		return irs.ClusterUpdating
-	case "aborted", "deleting":
+	case clusterStateAborted, clusterStateDeleting, clusterStateDeleted:
 		return irs.ClusterDeleting
+	case clusterStateDeleteFailed:
+		return irs.ClusterInactive
 	default:
 		return irs.ClusterInactive
 	}
+}
+
+// isClusterBeingDeleted reports whether the cluster is on its way out, so that its
+// dependent resources (worker pools, addons, VPE, kubeconfig) may already be gone.
+func isClusterBeingDeleted(state string) bool {
+	switch strings.ToLower(state) {
+	case clusterStateAborted, clusterStateDeleting, clusterStateDeleted:
+		return true
+	}
+	return false
 }
 
 func (ic *IbmClusterHandler) getDefaultResourceGroupId() (string, error) {
@@ -1875,6 +1936,14 @@ func (ic *IbmClusterHandler) installAutoScalerAddon(clusterReqInfo irs.ClusterIn
 }
 
 func (ic *IbmClusterHandler) setClusterInfo(rawCluster kubernetesserviceapiv1.GetClusterDetailResponse) (irs.ClusterInfo, error) {
+	// While the cluster is being deleted, its worker pools, addons and VPE disappear one by
+	// one. Looking them up would only cost API calls on every delete poll, and a lookup error
+	// would end the delete wait too early ("not found") or fail it. Return what the cluster
+	// record itself holds.
+	if isClusterBeingDeleted(rawCluster.State) {
+		return ic.setDeletingClusterInfo(rawCluster), nil
+	}
+
 	resourceGroupId, getResourceGroupErr := ic.getDefaultResourceGroupId()
 	if getResourceGroupErr != nil {
 		return irs.ClusterInfo{}, getResourceGroupErr
@@ -2074,7 +2143,7 @@ func (ic *IbmClusterHandler) setClusterInfo(rawCluster kubernetesserviceapiv1.Ge
 		SearchService:  ic.SearchService,
 	}
 
-	tags, err := tagHandler.ListTag(irs.CLUSTER, irs.IID{NameId: rawCluster.Name, SystemId: rawCluster.Id})
+	tags, err := listTagWithKnownCRN(&tagHandler, irs.CLUSTER, irs.IID{NameId: rawCluster.Name, SystemId: rawCluster.Id}, &rawCluster.Crn) // CRN is in hand: skips re-reading the resource
 	if err != nil {
 		cblogger.Warn("Failed to get tags of the CLUSTER (" + rawCluster.Name + "). err = " + err.Error())
 	}
@@ -2136,6 +2205,45 @@ func (ic *IbmClusterHandler) setClusterInfo(rawCluster kubernetesserviceapiv1.Ge
 	clusterInfo.KeyValueList = irs.StructToKeyValueList(clusterInfo)
 
 	return clusterInfo, nil
+}
+
+// setDeletingClusterInfo builds ClusterInfo from the cluster record alone, without calling
+// any other API. It is used while the cluster is being deleted.
+func (ic *IbmClusterHandler) setDeletingClusterInfo(rawCluster kubernetesserviceapiv1.GetClusterDetailResponse) irs.ClusterInfo {
+	var vpcIID irs.IID
+	if len(rawCluster.Vpcs) > 0 {
+		vpcIID.SystemId = rawCluster.Vpcs[0]
+	}
+
+	var serviceEndpoint string
+	if rawCluster.ServiceEndpoints.PublicServiceEndpointEnabled {
+		serviceEndpoint = rawCluster.ServiceEndpoints.PublicServiceEndpointURL
+	} else {
+		serviceEndpoint = rawCluster.ServiceEndpoints.PrivateServiceEndpointURL
+	}
+
+	createdTime, _ := strfmt.ParseDateTime(rawCluster.CreatedDate)
+
+	clusterInfo := irs.ClusterInfo{
+		IId: irs.IID{
+			NameId:   rawCluster.Name,
+			SystemId: rawCluster.Id,
+		},
+		Version: rawCluster.MasterKubeVersion,
+		Network: irs.NetworkInfo{
+			VpcIID: vpcIID,
+		},
+		AccessInfo: irs.AccessInfo{
+			Endpoint: serviceEndpoint,
+		},
+		Status:      ic.getClusterStatusFromString(rawCluster.State),
+		CreatedTime: time.Time(createdTime).Local(),
+	}
+
+	clusterInfo.Network.KeyValueList = irs.StructToKeyValueList(clusterInfo.Network)
+	clusterInfo.KeyValueList = irs.StructToKeyValueList(clusterInfo)
+
+	return clusterInfo
 }
 
 func (ic *IbmClusterHandler) uninstallAutoScalerAddon(clusterId string, clusterCrn string, resourceGroupId string) error {
@@ -2514,4 +2622,3 @@ func applyIBMNodeGroupScalingInfo(nodeGroups []irs.NodeGroupInfo, data string) e
 	}
 	return nil
 }
-

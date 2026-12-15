@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"os"
+	"time"
 
 	cblogger "github.com/cloud-barista/cb-log"
 	"github.com/sirupsen/logrus"
@@ -185,9 +186,6 @@ func (driver *GCPDriver) ConnectCloud(connectionInfo idrv.ConnectionInfo) (icon.
 		iConn.DNSClient = dnsClient
 	}
 
-	//cblog.Info("################## resource ConnectionInfo ##################")
-	//cblog.Info("iConn : ", iConn)
-	//cblog.Info("################## resource ConnectionInfo ##################")
 	return &iConn, nil
 }
 
@@ -195,7 +193,17 @@ func (driver *GCPDriver) ConnectCloud(connectionInfo idrv.ConnectionInfo) (icon.
 // cloud-platform, cloud-platform.read-only, compute, compute.readonly
 
 // auth scope : compute
-// 아래에서 cloud-platform을 사용하는데 vmClient 대체가 되는지 확인 필요.
+// TODO: check whether the cloud-platform scope below can replace the vmClient scope
+// gcpHTTPRequestTimeout bounds each API request, so that a request that never gets
+// a response does not block the caller (and the locks it holds) forever.
+// The handlers use context.Background(), which has no deadline.
+const gcpHTTPRequestTimeout = 5 * time.Minute
+
+func withRequestTimeout(client *http.Client) *http.Client {
+	client.Timeout = gcpHTTPRequestTimeout
+	return client
+}
+
 func getVMClient(credential idrv.CredentialInfo) (context.Context, *compute.Service, error) {
 	gcpType := "service_account"
 	data := make(map[string]string)
@@ -219,10 +227,11 @@ func getVMClient(credential idrv.CredentialInfo) (context.Context, *compute.Serv
 		// Use the OAuth2 transport with the custom client to ensure authentication.
 		client = &http.Client{
 			Transport: profile.NewOauth2Transport(countingClient.Transport, conf.TokenSource(context.Background())),
+			Timeout:   gcpHTTPRequestTimeout,
 		}
 	} else {
 		// Use the default client if CALL_COUNT is not set.
-		client = conf.Client(context.Background())
+		client = withRequestTimeout(conf.Client(context.Background()))
 	}
 
 	vmClient, err := compute.New(client)
@@ -237,17 +246,13 @@ func getVMClient(credential idrv.CredentialInfo) (context.Context, *compute.Serv
 // auth scope : cloud-platform
 func getContainerClient(credential idrv.CredentialInfo) (context.Context, *container.Service, error) {
 
-	// GCP 는  ClientSecret에
+	// GCP takes its credentials from ClientSecret
 	gcpType := "service_account"
 	data := make(map[string]string)
 
 	data["type"] = gcpType
 	data["private_key"] = credential.PrivateKey
 	data["client_email"] = credential.ClientEmail
-
-	//cblog.Debug("################## data ##################")
-	//cblog.Debug("data to json : ", data)
-	//cblog.Debug("################## data ##################")
 
 	res, _ := json.Marshal(data)
 	authURL := "https://www.googleapis.com/auth/cloud-platform"
@@ -260,7 +265,7 @@ func getContainerClient(credential idrv.CredentialInfo) (context.Context, *conta
 	}
 
 	ctx := context.Background()
-	client := conf.Client(ctx)
+	client := withRequestTimeout(conf.Client(ctx))
 
 	containerClient, err := container.NewService(ctx, option.WithHTTPClient(client))
 	if err != nil {
@@ -272,7 +277,7 @@ func getContainerClient(credential idrv.CredentialInfo) (context.Context, *conta
 
 func getBillingCatalogClient(credential idrv.CredentialInfo) (context.Context, *cloudbilling.APIService, error) {
 
-	// GCP 는  ClientSecret에
+	// GCP takes its credentials from ClientSecret
 	gcpType := "service_account"
 	data := make(map[string]string)
 
@@ -280,14 +285,10 @@ func getBillingCatalogClient(credential idrv.CredentialInfo) (context.Context, *
 	data["private_key"] = credential.PrivateKey
 	data["client_email"] = credential.ClientEmail
 
-	//cblog.Debug("################## data ##################")
-	//cblog.Debug("data to json : ", data)
-	//cblog.Debug("################## data ##################")
 	// https://www.googleapis.com/auth/cloud-platform
 
 	// https://www.googleapis.com/auth/cloud-billing
 	res, _ := json.Marshal(data)
-	//authURL := "https://www.googleapis.com/auth/cloud-platform"
 	authURL := "https://www.googleapis.com/auth/cloud-billing"
 
 	conf, err := goo.JWTConfigFromJSON(res, authURL)
@@ -297,7 +298,7 @@ func getBillingCatalogClient(credential idrv.CredentialInfo) (context.Context, *
 		return nil, nil, err
 	}
 
-	client := conf.Client(context.Background())
+	client := withRequestTimeout(conf.Client(context.Background()))
 
 	billingCatalogClient, err := cloudbilling.New(client)
 	if err != nil {
@@ -312,7 +313,7 @@ func getBillingCatalogClient(credential idrv.CredentialInfo) (context.Context, *
 
 func getCostEstimationClient(credential idrv.CredentialInfo) (context.Context, *cbb.Service, error) {
 
-	// GCP 는  ClientSecret에
+	// GCP takes its credentials from ClientSecret
 	gcpType := "service_account"
 	data := make(map[string]string)
 
@@ -320,14 +321,10 @@ func getCostEstimationClient(credential idrv.CredentialInfo) (context.Context, *
 	data["private_key"] = credential.PrivateKey
 	data["client_email"] = credential.ClientEmail
 
-	//cblog.Debug("################## data ##################")
-	//cblog.Debug("data to json : ", data)
-	//cblog.Debug("################## data ##################")
 	// https://www.googleapis.com/auth/cloud-platform
 
 	// https://www.googleapis.com/auth/cloud-billing
 	res, _ := json.Marshal(data)
-	//authURL := "https://www.googleapis.com/auth/cloud-platform"
 	authURL := "https://www.googleapis.com/auth/cloud-billing"
 
 	conf, err := goo.JWTConfigFromJSON(res, authURL)
@@ -338,7 +335,7 @@ func getCostEstimationClient(credential idrv.CredentialInfo) (context.Context, *
 	}
 
 	ctx := context.Background()
-	client := conf.Client(ctx)
+	client := withRequestTimeout(conf.Client(ctx))
 
 	costEstimationClient, err := cbb.NewService(ctx, option.WithHTTPClient(client))
 
@@ -352,17 +349,13 @@ func getCostEstimationClient(credential idrv.CredentialInfo) (context.Context, *
 
 func getFilestoreClient(credential idrv.CredentialInfo) (context.Context, *filestore.CloudFilestoreManagerClient, error) {
 
-	// GCP 는  ClientSecret에
+	// GCP takes its credentials from ClientSecret
 	gcpType := "service_account"
 	data := make(map[string]string)
 
 	data["type"] = gcpType
 	data["private_key"] = credential.PrivateKey
 	data["client_email"] = credential.ClientEmail
-
-	//cblog.Debug("################## data ##################")
-	//cblog.Debug("data to json : ", data)
-	//cblog.Debug("################## data ##################")
 
 	res, _ := json.Marshal(data)
 	authURL := "https://www.googleapis.com/auth/cloud-platform"
@@ -404,7 +397,7 @@ func getDNSClient(credential idrv.CredentialInfo) (context.Context, *dns.Service
 	}
 
 	ctx := context.Background()
-	client := conf.Client(ctx)
+	client := withRequestTimeout(conf.Client(ctx))
 
 	dnsClient, err := dns.NewService(ctx, option.WithHTTPClient(client))
 	if err != nil {
@@ -432,7 +425,7 @@ func getSQLAdminClient(credential idrv.CredentialInfo) (*sqladmin.Service, error
 	}
 
 	ctx := context.Background()
-	client := conf.Client(ctx)
+	client := withRequestTimeout(conf.Client(ctx))
 
 	sqlAdminClient, err := sqladmin.NewService(ctx, option.WithHTTPClient(client))
 	if err != nil {

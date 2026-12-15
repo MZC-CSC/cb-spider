@@ -1,3 +1,5 @@
+//go:build ignore
+
 // The CB-Spider is a sub-Framework of the Cloud-Barista Multi-Cloud Project.
 // The CB-Spider Mission is to connect all the clouds with a single interface.
 //
@@ -119,7 +121,7 @@ func handleVM() {
 
 					// ImageIID: irs.IID{NameId: "Windows 2022 STD (2023.11.21) KO", SystemId: "4b2b5dfb-d325-4153-8a88-eb39cdb181c9"},
 
-					// ImageIID: irs.IID{NameId: "Ubuntu Server 18.04.6 LTS (2021.12.21)", SystemId: "5396655e-166a-4875-80d2-ed8613aa054f"},
+					// ImageIID: irs.IID{NameId: "Ubuntu Server 24.04.5 LTS (2026.11.19)", SystemId: "1cc42a4d-53da-4da9-a464-5241839b68c5"},
 
 					// ImageIID:  irs.IID{NameId: "CentOS 6.10 (2018.10.23)", SystemId: "1c868787-6207-4ff2-a1e7-ae1331d6829b"},
 
@@ -152,7 +154,6 @@ func handleVM() {
 					cblogger.Info("VM 생성 완료!!", vmInfo)
 					spew.Dump(vmInfo)
 				}
-				//cblogger.Info(vm)
 
 				cblogger.Info("\nCreateVM Test Finished")
 
@@ -237,7 +238,6 @@ func handleVM() {
 					cblogger.Error("ListVMStatus 실패 : ")
 				} else {
 					cblogger.Info("ListVMStatus 실행 성공")
-					//cblogger.Info(vmStatusInfos)
 					spew.Dump(vmStatusInfos)
 				}
 
@@ -252,7 +252,6 @@ func handleVM() {
 				} else {
 					cblogger.Info("ListVM 실행 성공")
 					cblogger.Info("=========== VM 목록 ================")
-					// cblogger.Info(vmList)
 					spew.Dump(vmList)
 					cblogger.Infof("=========== VM 목록 수 : [%d] ================", len(vmList))
 					if len(vmList) > 0 {
@@ -273,14 +272,13 @@ func main() {
 	handleVM()
 }
 
-// handlerType : resources폴더의 xxxHandler.go에서 Handler이전까지의 문자열
-// (예) ImageHandler.go -> "Image"
+// handlerType : the part of the file name before "Handler" in resources/xxxHandler.go
+// (e.g.) ImageHandler.go -> "Image"
 func getResourceHandler(handlerType string) (interface{}, error) {
 	var cloudDriver idrv.CloudDriver
 	cloudDriver = new(nhndrv.NhnCloudDriver)
 
 	config := readConfigFile()
-	// spew.Dump(config)
 
 	connectionInfo := idrv.ConnectionInfo{
 		CredentialInfo: idrv.CredentialInfo{
@@ -325,16 +323,6 @@ func getResourceHandler(handlerType string) (interface{}, error) {
 	return resourceHandler, nil
 }
 
-// Region : 사용할 리전명 (ex) ap-northeast-2
-// ImageID : VM 생성에 사용할 AMI ID (ex) ami-047f7b46bd6dd5d84
-// BaseName : 다중 VM 생성 시 사용할 Prefix이름 ("BaseName" + "_" + "숫자" 형식으로 VM을 생성 함.) (ex) mcloud-barista
-// VMID : 라이프 사이트클을 테스트할 EC2 인스턴스ID
-// InstanceType : VM 생성시 사용할 인스턴스 타입 (ex) t2.micro
-// KeyName : VM 생성시 사용할 키페어 이름 (ex) mcloud-barista-keypair
-// MinCount :
-// MaxCount :
-// SubnetId : VM이 생성될 VPC의 SubnetId (ex) subnet-cf9ccf83
-// SecurityGroupID : 생성할 VM에 적용할 보안그룹 ID (ex) sg-0df1c209ea1915e4b
 type Config struct {
 	NhnCloud struct {
 		IdentityEndpoint string `yaml:"identity_endpoint"`

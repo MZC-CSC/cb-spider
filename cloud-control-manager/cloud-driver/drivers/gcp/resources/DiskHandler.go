@@ -29,7 +29,7 @@ const (
 	DefaultDiskType string = "pd-standard"
 )
 
-// disk 생성
+// CreateDisk creates a disk
 func (DiskHandler *GCPDiskHandler) CreateDisk(diskReqInfo irs.DiskInfo) (irs.DiskInfo, error) {
 	hiscallInfo := GetCallLogScheme(DiskHandler.Region, call.DISK, diskReqInfo.IId.NameId, "CreateDisk()")
 	start := call.Start()
@@ -39,10 +39,10 @@ func (DiskHandler *GCPDiskHandler) CreateDisk(diskReqInfo irs.DiskInfo) (irs.Dis
 	zone := DiskHandler.Region.Zone
 	diskName := diskReqInfo.IId.NameId
 
-	if diskReqInfo.Zone != "" { // #1067 disk의 zone이 있으면 해당 zone 사용.
+	if diskReqInfo.Zone != "" { // #1067 use the disk's zone if given
 		cblogger.Info("SetDisk zone before ", DiskHandler.Region)
 		zone = diskReqInfo.Zone
-		DiskHandler.Region.Zone = zone // Region은 동일할 것이고 zone을 새로 설정.
+		DiskHandler.Region.Zone = zone // Region stays the same; only the zone is replaced
 		cblogger.Info("SetDisk zone after ", DiskHandler.Region)
 	}
 
@@ -88,8 +88,12 @@ func (DiskHandler *GCPDiskHandler) CreateDisk(diskReqInfo irs.DiskInfo) (irs.Dis
 	}
 	calllogger.Info(call.String(hiscallInfo))
 
-	// Disk 생성 대기
-	WaitOperationComplete(DiskHandler.Client, projectID, region, zone, op.Name, 3)
+	// Wait for the disk creation
+	// use the wait result: it used to be ignored, so a timeout or a failed operation was reported as success
+	if waitErr := WaitOperationComplete(DiskHandler.Client, projectID, region, zone, op.Name, 3); waitErr != nil {
+		cblogger.Error(waitErr)
+		return irs.DiskInfo{}, waitErr
+	}
 	cblogger.Info("GetDisk zone ", DiskHandler.Region)
 	diskInfo, errDiskInfo := DiskHandler.GetDisk(irs.IID{NameId: diskName, SystemId: diskName})
 	if errDiskInfo != nil {
@@ -108,11 +112,10 @@ func (DiskHandler *GCPDiskHandler) ListDisk() ([]*irs.DiskInfo, error) {
 
 	projectID := DiskHandler.Credential.ProjectID
 	regionID := DiskHandler.Region.Region
-	//zone := DiskHandler.Region.Zone
 
 	cblogger.Debug("get ZoneInfo by region ")
 	//GetRegionZone(regionName string) (irs.RegionZoneInfo, error)
-	// #1067에 의해 connection의 zone -> region내 disk 조회로 변경
+	// #1067 look up disks within the region instead of the connection's zone
 	regionZoneHandler := GCPRegionZoneHandler{
 		Client:     DiskHandler.Client,
 		Credential: DiskHandler.Credential,
@@ -215,7 +218,11 @@ func (DiskHandler *GCPDiskHandler) ChangeDiskSize(diskIID irs.IID, size string) 
 	}
 	calllogger.Info(call.String(hiscallInfo))
 
-	WaitOperationComplete(DiskHandler.Client, projectID, region, zone, op.Name, 3)
+	// use the wait result: it used to be ignored, so a timeout or a failed operation was reported as success
+	if waitErr := WaitOperationComplete(DiskHandler.Client, projectID, region, zone, op.Name, 3); waitErr != nil {
+		cblogger.Error(waitErr)
+		return false, waitErr
+	}
 
 	return true, nil
 }
@@ -230,7 +237,7 @@ func (DiskHandler *GCPDiskHandler) DeleteDisk(diskIID irs.IID) (bool, error) {
 	targetZone := DiskHandler.Region.TargetZone
 	disk := diskIID.SystemId
 
-	// 대상 zone이 다른경우 targetZone을 사용
+	// use targetZone if the target zone differs
 	if targetZone != "" {
 		zone = targetZone
 	}
@@ -245,13 +252,17 @@ func (DiskHandler *GCPDiskHandler) DeleteDisk(diskIID irs.IID) (bool, error) {
 	}
 	calllogger.Info(call.String(hiscallInfo))
 
-	WaitOperationComplete(DiskHandler.Client, projectID, region, zone, op.Name, 3)
+	// use the wait result: it used to be ignored, so a timeout or a failed operation was reported as success
+	if waitErr := WaitOperationComplete(DiskHandler.Client, projectID, region, zone, op.Name, 3); waitErr != nil {
+		cblogger.Error(waitErr)
+		return false, waitErr
+	}
 
 	return true, nil
 }
 
 func (DiskHandler *GCPDiskHandler) AttachDisk(diskIID irs.IID, ownerVM irs.IID) (irs.DiskInfo, error) {
-	// disk와 vm의 zone valid check
+	// Check that the disk and the VM are in the same zone
 	attachDiskInfo, err := DiskHandler.GetDisk(diskIID)
 	if err != nil {
 		cblogger.Error(err)
@@ -280,7 +291,7 @@ func (DiskHandler *GCPDiskHandler) AttachDisk(diskIID irs.IID, ownerVM irs.IID) 
 		return irs.DiskInfo{}, errors.New(string("The disk and the VM must be in the same zone."))
 	}
 
-	// vmStatus는 다시 조회해야 하기 때문에 attach할 수 있는 상태가 아니면 오류로 return
+	// Re-query the VM status; return an error if the VM is not in a state that allows attach
 	// valid check end
 
 	hiscallInfo := GetCallLogScheme(DiskHandler.Region, call.DISK, diskIID.NameId, "AttachDisk()")
@@ -288,8 +299,7 @@ func (DiskHandler *GCPDiskHandler) AttachDisk(diskIID irs.IID, ownerVM irs.IID) 
 
 	projectID := DiskHandler.Credential.ProjectID
 	region := DiskHandler.Region.Region
-	//zone := DiskHandler.Region.Zone
-	zone := vmInfo.Region.Zone // vm의 zone으로 설정
+	zone := vmInfo.Region.Zone // Use the VM's zone
 	instance := ownerVM.SystemId
 
 	attachedDisk := &compute.AttachedDisk{
@@ -306,9 +316,13 @@ func (DiskHandler *GCPDiskHandler) AttachDisk(diskIID irs.IID, ownerVM irs.IID) 
 	}
 	calllogger.Info(call.String(hiscallInfo))
 
-	WaitOperationComplete(DiskHandler.Client, projectID, region, zone, op.Name, 3)
+	// use the wait result: it used to be ignored, so a timeout or a failed operation was reported as success
+	if waitErr := WaitOperationComplete(DiskHandler.Client, projectID, region, zone, op.Name, 3); waitErr != nil {
+		cblogger.Error(waitErr)
+		return irs.DiskInfo{}, waitErr
+	}
 
-	// attach가 끝나면 disk정보 return
+	// Return the disk info once the attach is done
 	diskInfo, errDiskInfo := DiskHandler.GetDisk(diskIID)
 	if errDiskInfo != nil {
 		cblogger.Error(errDiskInfo)
@@ -359,7 +373,11 @@ func (DiskHandler *GCPDiskHandler) DetachDisk(diskIID irs.IID, ownerVM irs.IID) 
 	}
 	calllogger.Info(call.String(hiscallInfo))
 
-	WaitOperationComplete(DiskHandler.Client, projectID, region, zone, op.Name, 3)
+	// use the wait result: it used to be ignored, so a timeout or a failed operation was reported as success
+	if waitErr := WaitOperationComplete(DiskHandler.Client, projectID, region, zone, op.Name, 3); waitErr != nil {
+		cblogger.Error(waitErr)
+		return false, waitErr
+	}
 
 	return true, nil
 }
@@ -399,7 +417,7 @@ func convertGCPStatusToDiskStatus(status string, users []string) (irs.DiskStatus
 	} else if status == GCPDiskFailed {
 		returnStatus = irs.DiskError
 	} else if status == GCPDiskReady {
-		if users != nil {
+		if len(users) > 0 {
 			returnStatus = irs.DiskAttached
 		} else {
 			returnStatus = irs.DiskAvailable
@@ -416,16 +434,15 @@ func convertDiskInfo(diskResp *compute.Disk) (irs.DiskInfo, error) {
 	diskInfo.IId = irs.IID{NameId: diskResp.Name, SystemId: diskResp.Name}
 	diskInfo.DiskSize = strconv.FormatInt(diskResp.SizeGb, 10)
 	diskInfo.CreatedTime, _ = time.Parse(time.RFC3339, diskResp.CreationTimestamp)
-	//diskInfo.Zone = diskResp.Zone // diskResp의 zone은 url 형태이므로 zone 만 추출
-	index := strings.Index(diskResp.Zone, "zones/") // "zones/"의 인덱스를 찾음
+	index := strings.Index(diskResp.Zone, "zones/")
 	if index != -1 {
-		diskInfo.Zone = diskResp.Zone[index+len("zones/"):] // "zones/" 다음의 문자열을 추출
+		diskInfo.Zone = diskResp.Zone[index+len("zones/"):]
 	} else {
 		diskInfo.Zone = diskResp.Zone
 	}
 
 	// Users : the users of the disk (attached instances)
-	if diskResp.Users != nil {
+	if len(diskResp.Users) > 0 {
 		arrUsers := strings.Split(diskResp.Users[0], "/")
 		ownerVM := arrUsers[len(arrUsers)-1]
 		diskInfo.OwnerVM = irs.IID{NameId: ownerVM, SystemId: ownerVM}
@@ -449,7 +466,6 @@ func convertDiskInfo(diskResp *compute.Disk) (irs.DiskInfo, error) {
 	}
 	diskInfo.TagList = tags
 
-	// 2025-03-13 StructToKeyValueList 사용으로 변경
 	diskInfo.KeyValueList = irs.StructToKeyValueList(diskResp)
 
 	return diskInfo, nil

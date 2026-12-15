@@ -1054,15 +1054,6 @@ func (securityHandler *NcpVpcSecurityHandler) RemoveRules(sgIID irs.IID, securit
 		}
 	}
 
-	// // Return Current S/G Info.
-	// sgInfo, err := securityHandler.GetSecurity(irs.IID{SystemId: sgNo})
-	// if err != nil {
-	// 	cblogger.Error(err.Error())
-	// 	LoggingError(callLogInfo, err)
-	// 	return false, err
-	// }
-	// spew.Dump(sgInfo)
-
 	return true, nil
 }
 
@@ -1120,7 +1111,7 @@ func (securityHandler *NcpVpcSecurityHandler) ExtractSecurityRuleInfo(ncpVpcSGId
 	}
 	ruleListResult, err := securityHandler.VMClient.V2Api.GetAccessControlGroupRuleList(&sgRuleReq)
 	if err != nil {
-		cblogger.Error(*ruleListResult.ReturnMessage)
+		cblogger.Error(err) // ruleListResult is nil when the API returns an error
 		return nil, err
 	}
 	if *ruleListResult.TotalRows < 1 {

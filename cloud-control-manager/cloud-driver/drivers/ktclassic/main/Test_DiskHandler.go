@@ -1,3 +1,5 @@
+//go:build ignore
+
 // The CB-Spider is a sub-Framework of the Cloud-Barista Multi-Cloud Project.
 // The CB-Spider Mission is to connect all the clouds with a single interface.
 //
@@ -188,8 +190,8 @@ func main() {
 	handleDisk()
 }
 
-// handlerType : resources폴더의 xxxHandler.go에서 Handler이전까지의 문자열
-// (예) ImageHandler.go -> "Image"
+// handlerType : the part of the file name before "Handler" in resources/xxxHandler.go
+// (e.g.) ImageHandler.go -> "Image"
 func getResourceHandler(handlerType string) (interface{}, error) {
 	var cloudDriver idrv.CloudDriver
 	cloudDriver = new(ktdrv.KtCloudDriver)
@@ -264,7 +266,7 @@ type Config struct {
 	} `yaml:"ktcloud"`
 }
 
-// 환경변수 CBSPIDER_PATH 설정 후 해당 폴더 하위에 /config/config.yaml 파일 생성해야 함.
+// Set CBSPIDER_ROOT and create /config/config.yaml under it.
 func readConfigFile() Config {
 	rootPath := os.Getenv("CBSPIDER_ROOT")
 	configPath := rootPath + "/cloud-control-manager/cloud-driver/drivers/ktcloud/main/config/config.yaml"
@@ -282,8 +284,6 @@ func readConfigFile() Config {
 	}
 
 	cblogger.Info("Loaded ConfigFile...")
-	//spew.Dump(config)
-	//cblogger.Info(config)
 
 	// NOTE Just for test
 	//cblogger.Info(config.KtCloud.KtCloudAccessKeyID)

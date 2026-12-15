@@ -8,7 +8,7 @@
 package resources
 
 import (
-	// "errors"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -87,9 +87,6 @@ func (diskHandler *KTVpcDiskHandler) CreateDisk(diskReqInfo irs.DiskInfo) (irs.D
 		Name:             diskReqInfo.IId.NameId,
 		UsagePlanType:    DefaultDiskUsagePlanType,
 	}
-	// cblogger.Info("\n### Disk create 0pts : ")
-	// spew.Dump(create0pts)
-	// cblogger.Info("\n")
 
 	start := call.Start()
 	diskResult, err := volumes2.Create(diskHandler.VolumeClient, create0pts).Extract()
@@ -155,7 +152,6 @@ func (diskHandler *KTVpcDiskHandler) ListDisk() ([]*irs.DiskInfo, error) {
 		loggingError(callLogInfo, newErr)
 		return nil, newErr
 	}
-	// spew.Dump(ktVolumeList)
 
 	var volumeInfoList []*irs.DiskInfo
 	for _, volume := range ktVolumeList {
@@ -190,8 +186,6 @@ func (diskHandler *KTVpcDiskHandler) GetDisk(diskIID irs.IID) (irs.DiskInfo, err
 		return irs.DiskInfo{}, newErr
 	}
 	loggingInfo(callLogInfo, start)
-	// cblogger.Info(ktVolumeInfo)
-	// spew.Dump(ktVolumeInfo)
 
 	volumeInfo, err := diskHandler.mappingDiskInfo(*ktVolumeInfo)
 	if err != nil {
@@ -220,23 +214,23 @@ func (diskHandler *KTVpcDiskHandler) DeleteDisk(diskIID irs.IID) (bool, error) {
 		return false, newErr
 	}
 
-	// curStatus, err := diskHandler.getDiskStatus(diskIID)
-	// if err != nil {
-	// 	newErr := fmt.Errorf("Failed to Get the Disk Status : [%v] ", err)
-	// 	cblogger.Error(newErr.Error())
-	// 	return false, newErr
-	// } else if strings.EqualFold(string(curStatus), string(irs.DiskAttached)) {
-	// 	newErr := fmt.Errorf("Failed to Delete the Disk Volume. The Disk Status is 'Attached'.")
-	// 	cblogger.Error(newErr.Error())
-	// 	loggingError(callLogInfo, newErr)
-	// 	return false, newErr
-	// }
-
 	delOpts := volumes2.DeleteOpts{
 		Cascade: true, // Delete all snapshots of this volume as well.
 	}
 	start := call.Start()
 	delErr := volumes2.Delete(diskHandler.VolumeClient, diskIID.SystemId, delOpts).ExtractErr()
+	if delErr != nil && strings.Contains(strings.ToLower(delErr.Error()), "attached") {
+		// KT Cloud can leave a volume 'in-use' with an attachment to a VM that was already terminated.
+		// Release only such stale attachments, then retry the delete once.
+		released, relErr := diskHandler.releaseStaleAttachments(diskIID.SystemId)
+		if relErr != nil {
+			cblogger.Errorf("Could not release stale attachments of the Disk [%s] : [%v]", diskIID.SystemId, relErr)
+		} else if released {
+			delErr = volumes2.Delete(diskHandler.VolumeClient, diskIID.SystemId, delOpts).ExtractErr()
+		} else {
+			cblogger.Errorf("The Disk [%s] has no stale attachment to release (it is attached to an existing VM, or KT reports no attachment)", diskIID.SystemId)
+		}
+	}
 	if delErr != nil {
 		newErr := fmt.Errorf("Failed to Delete the Disk Volume!! : [%v] ", delErr)
 		cblogger.Error(newErr.Error())
@@ -245,7 +239,40 @@ func (diskHandler *KTVpcDiskHandler) DeleteDisk(diskIID irs.IID) (bool, error) {
 	}
 	loggingInfo(callLogInfo, start)
 
+	// Volume deletion is asynchronous; wait until the volume is gone so that a failure ('error_deleting') is reported.
+	if waitErr := diskHandler.waitForDiskDeletion(diskIID.SystemId); waitErr != nil {
+		newErr := fmt.Errorf("failed to wait for the disk [%s] to be deleted: %w", diskIID.SystemId, waitErr)
+		cblogger.Error(newErr.Error())
+		loggingError(callLogInfo, newErr)
+		return false, newErr
+	}
+
 	return true, nil
+}
+
+// waitForDiskDeletion waits until the volume returns 'not found', failing fast on 'error_deleting'.
+func (diskHandler *KTVpcDiskHandler) waitForDiskDeletion(volumeId string) error {
+	return waitUntilGone(5*time.Minute, 5*time.Second, func() (bool, error) {
+		vol, err := volumes2.Get(diskHandler.VolumeClient, volumeId).Extract()
+		if err != nil {
+			if isKTNotFoundErr(err) {
+				return true, nil
+			}
+			return false, err
+		}
+		return diskDeletionDone(vol.Status)
+	})
+}
+
+// diskDeletionDone classifies a KT volume status seen while waiting for the volume deletion.
+func diskDeletionDone(status string) (bool, error) {
+	switch strings.ToLower(status) {
+	case "deleted":
+		return true, nil
+	case "error_deleting":
+		return false, fmt.Errorf("the disk status is '%s': %w", status, errTerminalState)
+	}
+	return false, nil
 }
 
 func (diskHandler *KTVpcDiskHandler) AttachDisk(diskIID irs.IID, vmIID irs.IID) (irs.DiskInfo, error) {
@@ -359,7 +386,39 @@ func (diskHandler *KTVpcDiskHandler) DetachDisk(diskIID irs.IID, vmIID irs.IID) 
 	}
 	loggingInfo(callLogInfo, start)
 
+	// The detach is async ('detaching' is reported as Attached): wait until the disk is Available,
+	// so that a Get, attach or delete right after this sees the detached disk.
+	if waitErr := diskHandler.waitForDiskDetachment(diskIID); waitErr != nil {
+		newErr := fmt.Errorf("Failed to Wait for the Disk Detachment. [%v]", waitErr)
+		cblogger.Error(newErr.Error())
+		loggingError(callLogInfo, newErr)
+		return false, newErr
+	}
+
 	return true, nil
+}
+
+// Waiting for up to 5 minutes during Disk Detachment until the Disk is Available
+func (diskHandler *KTVpcDiskHandler) waitForDiskDetachment(diskIID irs.IID) error {
+	const interval = 2 * time.Second
+	const timeout = 5 * time.Minute
+	for deadline := time.Now().Add(timeout); ; {
+		curStatus, err := diskHandler.getDiskStatus(diskIID)
+		if err != nil {
+			return fmt.Errorf("Failed to Get the Disk Status of [%s] : [%v]", diskIID.NameId, err)
+		}
+		switch curStatus {
+		case irs.DiskAvailable:
+			return nil
+		case irs.DiskError:
+			return fmt.Errorf("The Disk [%s] status is '%s' during the Disk 'Detachment'", diskIID.NameId, curStatus)
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("Despite waiting for %v, the Disk [%s] status is '%s'", timeout, diskIID.NameId, curStatus)
+		}
+		cblogger.Infof("The Disk is still [%s], so wait during the Disk 'Detachment'.", curStatus)
+		time.Sleep(interval)
+	}
 }
 
 // Waiting for up to 500 seconds during Disk creation until Disk info. can be get
@@ -465,6 +524,12 @@ func convertDiskStatus(diskStatus string) irs.DiskStatus {
 		resultStatus = irs.DiskAvailable
 	case "in-use":
 		resultStatus = irs.DiskAttached
+	// Transitional statuses are reported with the 5 standard statuses (Creating, Available, Attached,
+	// Deleting, Error): a disk keeps its previous status until the attach/detach is done.
+	case "attaching", "reserved": // 'reserved' precedes 'attaching' in the Cinder attach flow
+		resultStatus = irs.DiskAvailable
+	case "detaching":
+		resultStatus = irs.DiskAttached
 	case "deleting":
 		resultStatus = irs.DiskDeleting
 	case "error":
@@ -512,9 +577,6 @@ func (diskHandler *KTVpcDiskHandler) isBootableDisk(diskIID irs.IID) (bool, erro
 
 func (diskHandler *KTVpcDiskHandler) mappingDiskInfo(volume volumes2.Volume) (irs.DiskInfo, error) {
 	cblogger.Info("KT Cloud VPC Driver: called mappingDiskInfo()")
-	// cblogger.Info("\n\n### volume : ")
-	// spew.Dump(volume)
-	// cblogger.Info("\n")
 
 	// Convert to KTC
 	convertedTime, err := convertTimeToKTC(volume.CreatedAt)
@@ -552,9 +614,8 @@ func (diskHandler *KTVpcDiskHandler) mappingDiskInfo(volume volumes2.Volume) (ir
 			// ### Because of the abnormal cases of KT Cloud Volume aftger VM Terminateon(Except Not exist VM)
 			ktVm, err := servers.Get(diskHandler.VMClient, attachment.ServerID).Extract()
 			if err != nil {
-				newErr := fmt.Errorf("Failed to Get Volume Info list!! : [%v] ", err)
-				cblogger.Error(newErr.Error())
-				// return irs.DiskInfo{}, newErr
+				// Expected while the attached VM is being (or was just) deleted, so not logged as an error
+				cblogger.Infof("Failed to Get the VM [%s] of the Disk attachment : [%v]", attachment.ServerID, err)
 			} else if !strings.EqualFold(ktVm.Name, "") {
 				diskInfo.OwnerVM = irs.IID{
 					NameId:   ktVm.Name,
@@ -649,7 +710,6 @@ func (diskHandler *KTVpcDiskHandler) getKtVolumeList() ([]volumes2.Volume, error
 		loggingError(callLogInfo, newErr)
 		return nil, newErr
 	}
-	// spew.Dump(ktVolumeList)
 
 	if len(ktVolumeList) < 1 {
 		newErr := fmt.Errorf("KT Cloud Volume does Not Exist!!")
@@ -703,4 +763,77 @@ func (diskHandler *KTVpcDiskHandler) ListIID() ([]*irs.IID, error) {
 		iidList = append(iidList, iid)
 	}
 	return iidList, nil
+}
+
+// isKTNotFoundErr reports whether err is a 'not found' from KT Cloud. KT can return it as an HTTP 400
+// whose body is {"itemNotFound":{"code":404,...}}, so the message is checked as well as the type.
+func isKTNotFoundErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	var e404 ktvpcsdk.ErrDefault404
+	if errors.As(err, &e404) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "itemnotfound") || strings.Contains(msg, "could not be found")
+}
+
+// releaseStaleAttachments detaches the attachments of a volume whose VM no longer exists.
+// KT Cloud can leave a volume 'in-use' with an attachment to a terminated VM, which blocks DeleteDisk.
+// KT's Cinder rejects a volume-side detach of a Nova attachment (409 ConflictNovaUsingAttachment),
+// but the Compute API detach (os-volume_attachments) still works for the terminated VM
+// once its soft-delete has finished.
+// Nothing is touched if any attached VM still exists.
+// It returns true when stale attachments were released and the volume became 'available'.
+func (diskHandler *KTVpcDiskHandler) releaseStaleAttachments(volumeId string) (bool, error) {
+	vol, err := volumes2.Get(diskHandler.VolumeClient, volumeId).Extract()
+	if err != nil {
+		return false, err
+	}
+	if len(vol.Attachments) == 0 {
+		return false, nil
+	}
+	for _, att := range vol.Attachments {
+		_, err := servers.Get(diskHandler.VMClient, att.ServerID).Extract()
+		if err == nil {
+			return false, nil // attached to an existing VM: not stale
+		}
+		if !isKTNotFoundErr(err) {
+			return false, err
+		}
+	}
+	for _, att := range vol.Attachments {
+		cblogger.Infof("Releasing the stale attachment of the Disk [%s] to the terminated VM [%s]", volumeId, att.ServerID)
+		// Right after VM deletion, KT keeps the VM in task_state 'soft-deleting' for a while (the VM is
+		// already 404 to Get) and rejects the detach with 409; retry until that finishes.
+		var detachErr error
+		for i := 0; i < 15; i++ {
+			detachErr = vattach.Delete(diskHandler.VMClient, att.ServerID, volumeId).ExtractErr()
+			if detachErr == nil || !strings.Contains(detachErr.Error()+ktErrBody(detachErr), "soft-deleting") {
+				break
+			}
+			time.Sleep(4 * time.Second)
+		}
+		if detachErr != nil {
+			return false, fmt.Errorf("failed to detach the Disk [%s] from the terminated VM [%s] : %v%s", volumeId, att.ServerID, detachErr, ktErrBody(detachErr))
+		}
+	}
+	for i := 0; i < 30; i++ {
+		vol, err = volumes2.Get(diskHandler.VolumeClient, volumeId).Extract()
+		if err == nil && strings.EqualFold(vol.Status, "available") {
+			return true, nil
+		}
+		time.Sleep(2 * time.Second)
+	}
+	return false, fmt.Errorf("the Disk [%s] did not become 'available' after releasing its stale attachments", volumeId)
+}
+
+// ktErrBody returns the response body of a KT API error, if any, to show why a request was rejected.
+func ktErrBody(err error) string {
+	var e ktvpcsdk.ErrUnexpectedResponseCode
+	if errors.As(err, &e) && len(e.Body) > 0 {
+		return " (" + string(e.Body) + ")"
+	}
+	return ""
 }

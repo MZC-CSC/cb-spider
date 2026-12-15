@@ -367,8 +367,36 @@ func CreateRDBMS(connectionName string, rsType string, reqInfo cres.RDBMSInfo, I
 		return nil, err
 	}
 
-	vpcSPLock.RLock(connectionName, reqInfo.VpcIID.NameId)
-	defer vpcSPLock.RUnlock(connectionName, reqInfo.VpcIID.NameId)
+	// Mark the VPC, Subnets and SecurityGroups as in use until this create ends, so that deleting them
+	// meanwhile is rejected right away (see InUseRegistry.go). The RLocks below are held only while
+	// resolving IIDs: holding the SG RLocks for the whole create (5-20 minutes) made a waiting
+	// DeleteSecurity/AddRules block GetSecurity/ListSecurity of the connection for that long.
+	subnetNames := make([]string, 0, len(reqInfo.SubnetIIDs))
+	for _, sn := range reqInfo.SubnetIIDs {
+		subnetNames = append(subnetNames, sn.NameId)
+	}
+	refSGNames := make([]string, 0, len(reqInfo.SecurityGroupIIDs))
+	for _, sg := range reqInfo.SecurityGroupIIDs {
+		refSGNames = append(refSGNames, sg.NameId)
+	}
+	// On a CSP that may place the RDBMS in any Subnet of the VPC, mark all of them.
+	vpcScoped := false
+	if drvCapabilityInfo, capErr := GetDriverCapabilityInfo(connectionName); capErr == nil {
+		vpcScoped = drvCapabilityInfo.RDBMS_VPC_SCOPED
+	}
+	createRefs := registerCreateRefs(connectionName, createRefTargets{
+		OwnerKind:     "RDBMS",
+		OwnerName:     reqInfo.IId.NameId,
+		VPCName:       reqInfo.VpcIID.NameId,
+		SubnetNames:   subnetNames,
+		SGNames:       refSGNames, // NHN ignores SGs; marking them is harmless
+		AllVPCSubnets: vpcScoped,
+	})
+	defer createRefs.release()
+
+	var refLocks refRLocks
+	defer refLocks.release()
+	refLocks.rLock(vpcSPLock, connectionName, reqInfo.VpcIID.NameId)
 
 	//+++++++++++++++++++++++++++++++++++++++++++
 	// set VPC's SystemId
@@ -443,9 +471,13 @@ func CreateRDBMS(connectionName string, rsType string, reqInfo cres.RDBMSInfo, I
 		return nil, err
 	}
 	if !strings.EqualFold(providerName, "NHN") {
+		// lock all SGs first in sorted order (see rLockAll); duplicated names are locked once
+		sgNames := make([]string, 0, len(reqInfo.SecurityGroupIIDs))
+		for _, sgIID := range reqInfo.SecurityGroupIIDs {
+			sgNames = append(sgNames, sgIID.NameId)
+		}
+		refLocks.rLockAll(sgSPLock, connectionName, sgNames)
 		for idx, sgIID := range reqInfo.SecurityGroupIIDs {
-			sgSPLock.RLock(connectionName, sgIID.NameId)
-			defer sgSPLock.RUnlock(connectionName, sgIID.NameId)
 			var sgIIdInfo SGIIDInfo
 			if os.Getenv("PERMISSION_BASED_CONTROL_MODE") != "" {
 				var iidInfoList []*SGIIDInfo
@@ -471,6 +503,9 @@ func CreateRDBMS(connectionName string, rsType string, reqInfo cres.RDBMSInfo, I
 		}
 	}
 	//+++++++++++++++++++++++++++++++++++++++++++
+
+	// IIDs are resolved: do not hold the VPC/SG locks during the long CSP create call
+	refLocks.release()
 
 	cldConn, err := ccm.GetCloudConnection(connectionName)
 	if err != nil {
@@ -596,6 +631,46 @@ func setRDBMSSubnetUserIID(connectionName string, vpcIIDInfo VPCIIDInfo, info *c
 	}
 }
 
+// setRDBMSNetworkUserIID sets VPC/Subnet/SG IIDs of info to user-friendly IIDs from metadb.
+// If the owner VPC's metadata no longer exists (e.g., the VPC was force-deleted),
+// the CSP-provided network info is kept as-is and no error is returned, so the
+// RDBMS is still listed and can be deleted.
+func setRDBMSNetworkUserIID(connectionName string, iidInfo *RDBMSIIDInfo, info *cres.RDBMSInfo) error {
+	var vpcIIDInfo VPCIIDInfo
+	var err error
+	if os.Getenv("PERMISSION_BASED_CONTROL_MODE") != "" {
+		var vpcIIDInfoList []*VPCIIDInfo
+		err = getAuthIIDInfoList(connectionName, &vpcIIDInfoList)
+		if err != nil {
+			cblog.Error(err)
+			return err
+		}
+		var castedIIDInfo interface{}
+		castedIIDInfo, err = getAuthIIDInfo(&vpcIIDInfoList, iidInfo.OwnerVPCName)
+		if err == nil {
+			vpcIIDInfo = *castedIIDInfo.(*VPCIIDInfo)
+		}
+	} else {
+		err = infostore.GetByConditions(&vpcIIDInfo, CONNECTION_NAME_COLUMN, connectionName, NAME_ID_COLUMN, iidInfo.OwnerVPCName)
+	}
+	if err != nil {
+		if checkNotFoundError(err) {
+			cblog.Warnf("RDBMS '%s': owner VPC '%s' metadata not found; keeping CSP network info: %v",
+				iidInfo.NameId, iidInfo.OwnerVPCName, err)
+			return nil
+		}
+		cblog.Error(err)
+		return err
+	}
+	info.VpcIID = getUserIID(cres.IID{NameId: vpcIIDInfo.NameId, SystemId: vpcIIDInfo.SystemId})
+
+	// set SubnetIIDs UserIID
+	setRDBMSSubnetUserIID(connectionName, vpcIIDInfo, info)
+	// set SecurityGroupIIDs UserIID
+	setRDBMSSGUserIID(connectionName, vpcIIDInfo, info)
+	return nil
+}
+
 // setRDBMSSGUserIID sets SecurityGroupIIDs to user-friendly names from metadb
 func setRDBMSSGUserIID(connectionName string, vpcIIDInfo VPCIIDInfo, info *cres.RDBMSInfo) {
 	for idx, sgIID := range info.SecurityGroupIIDs {
@@ -675,12 +750,11 @@ func ListRDBMS(connectionName string, rsType string) ([]*cres.RDBMSInfo, error) 
 	infoList2 := []*cres.RDBMSInfo{}
 	for _, iidInfo := range iidInfoList {
 
-		rdbmsSPLock.RLock(connectionName, iidInfo.NameId)
-
+		// No per-item RLock (same as ListVM): DeleteRDBMS holds the write lock while the driver waits for
+		// the CSP deletion (minutes), which blocked the whole list. An item deleted meanwhile is not-found.
 		// get resource(SystemId)
 		info, err := handler.GetRDBMS(getDriverIID(cres.IID{NameId: iidInfo.NameId, SystemId: iidInfo.SystemId}))
 		if err != nil {
-			rdbmsSPLock.RUnlock(connectionName, iidInfo.NameId)
 			if checkNotFoundError(err) {
 				cblog.Error(err)
 				info = cres.RDBMSInfo{IId: cres.IID{NameId: iidInfo.NameId, SystemId: iidInfo.SystemId}}
@@ -690,39 +764,14 @@ func ListRDBMS(connectionName string, rsType string) ([]*cres.RDBMSInfo, error) 
 			cblog.Error(err)
 			return nil, err
 		}
-		rdbmsSPLock.RUnlock(connectionName, iidInfo.NameId)
 
 		// (3) set ResourceInfo(IID.NameId)
 		info.IId = getUserIID(cres.IID{NameId: iidInfo.NameId, SystemId: iidInfo.SystemId})
 
-		// set VPC UserIID
-		var vpcIIDInfo VPCIIDInfo
-		if os.Getenv("PERMISSION_BASED_CONTROL_MODE") != "" {
-			var iidInfoList []*VPCIIDInfo
-			err = getAuthIIDInfoList(connectionName, &iidInfoList)
-			if err != nil {
-				cblog.Error(err)
-				return nil, err
-			}
-			castedIIDInfo, err := getAuthIIDInfo(&iidInfoList, iidInfo.OwnerVPCName)
-			if err != nil {
-				cblog.Error(err)
-				return nil, err
-			}
-			vpcIIDInfo = *castedIIDInfo.(*VPCIIDInfo)
-		} else {
-			err = infostore.GetByConditions(&vpcIIDInfo, CONNECTION_NAME_COLUMN, connectionName, NAME_ID_COLUMN, iidInfo.OwnerVPCName)
-			if err != nil {
-				cblog.Error(err)
-				return nil, err
-			}
+		// set VPC, SubnetIIDs, SecurityGroupIIDs UserIID
+		if err := setRDBMSNetworkUserIID(connectionName, iidInfo, &info); err != nil {
+			return nil, err
 		}
-		info.VpcIID = getUserIID(cres.IID{NameId: vpcIIDInfo.NameId, SystemId: vpcIIDInfo.SystemId})
-
-		// set SubnetIIDs UserIID
-		setRDBMSSubnetUserIID(connectionName, vpcIIDInfo, &info)
-		// set SecurityGroupIIDs UserIID
-		setRDBMSSGUserIID(connectionName, vpcIIDInfo, &info)
 
 		redactRDBMSMasterCredentials(&info)
 
@@ -806,34 +855,10 @@ func GetRDBMS(connectionName string, rsType string, nameID string) (*cres.RDBMSI
 	// (3) set ResourceInfo(IID.NameId)
 	info.IId = getUserIID(cres.IID{NameId: iidInfo.NameId, SystemId: iidInfo.SystemId})
 
-	// set VPC UserIID
-	var vpcIIDInfo VPCIIDInfo
-	if os.Getenv("PERMISSION_BASED_CONTROL_MODE") != "" {
-		var iidInfoList []*VPCIIDInfo
-		err = getAuthIIDInfoList(connectionName, &iidInfoList)
-		if err != nil {
-			cblog.Error(err)
-			return nil, err
-		}
-		castedIIDInfo, err := getAuthIIDInfo(&iidInfoList, iidInfo.OwnerVPCName)
-		if err != nil {
-			cblog.Error(err)
-			return nil, err
-		}
-		vpcIIDInfo = *castedIIDInfo.(*VPCIIDInfo)
-	} else {
-		err = infostore.GetByConditions(&vpcIIDInfo, CONNECTION_NAME_COLUMN, connectionName, NAME_ID_COLUMN, iidInfo.OwnerVPCName)
-		if err != nil {
-			cblog.Error(err)
-			return nil, err
-		}
+	// set VPC, SubnetIIDs, SecurityGroupIIDs UserIID
+	if err := setRDBMSNetworkUserIID(connectionName, iidInfo, &info); err != nil {
+		return nil, err
 	}
-	info.VpcIID = getUserIID(cres.IID{NameId: vpcIIDInfo.NameId, SystemId: vpcIIDInfo.SystemId})
-
-	// set SubnetIIDs UserIID
-	setRDBMSSubnetUserIID(connectionName, vpcIIDInfo, &info)
-	// set SecurityGroupIIDs UserIID
-	setRDBMSSGUserIID(connectionName, vpcIIDInfo, &info)
 
 	redactRDBMSMasterCredentials(&info)
 
@@ -1136,13 +1161,14 @@ type RDBMSSecureTransportInfo struct {
 	// metadata (no CSP exposes this directly):
 	//   - DISABLED: TLSInUse=false — the server offers no TLS at all (e.g. Alibaba/Tencent/NCP
 	//     with TLS turned off).
-	//   - VERIFY_CA: TLSInUse=true, but the server's certificate has no Subject Alternative Name
-	//     at all, so hostname verification (VERIFY_IDENTITY) will always fail regardless of
-	//     client config — e.g. MySQL's own auto-generated certs on OpenStack Trove/NHN Cloud
+	//   - VERIFY_CA: TLSInUse=true, but the server's certificate is not valid for the Endpoint
+	//     host, so hostname verification (VERIFY_IDENTITY) against the Endpoint always fails —
+	//     e.g. MySQL's own auto-generated certs without any Subject Alternative Name on OpenStack
+	//     Trove/NHN Cloud, or GCP, whose Endpoint is an IP while its certificate has only a DNS SAN
 	//     (see test/rdbms-mysql-test/tls-test/README.md's Known Caveats). Chain-only
 	//     verification against CACertificate above still works.
-	//   - VERIFY_IDENTITY: TLSInUse=true and the certificate carries a usable SAN (e.g. AWS,
-	//     Azure, GCP, IBM) — the strongest mode is safe to use.
+	//   - VERIFY_IDENTITY: TLSInUse=true and the certificate is valid for the Endpoint host
+	//     (e.g. AWS, Azure, IBM) — the strongest mode is safe to use.
 	// Empty when TLSInUse=true but the certificate probe itself failed (see CACertificateError):
 	// there's then no basis to tell VERIFY_CA and VERIFY_IDENTITY apart.
 	RecommendedSSLMode string `json:"RecommendedSSLMode,omitempty"`
@@ -1282,12 +1308,12 @@ func GetRDBMSSecureTransportStatus(connectionName, rdbmsName, masterUserName, ma
 				port = "5432"
 			}
 		}
-		if cert, hasSAN, err := fetchRDBMSCACertificate(string(info.DBEngine), host, port); err != nil {
+		if cert, hostVerifiable, err := fetchRDBMSCACertificate(string(info.DBEngine), host, port); err != nil {
 			cblog.Warnf("GetRDBMSSecureTransportStatus: CA certificate probe failed for %s: %v", rdbmsName, err)
 			result.CACertificateError = err.Error()
 		} else {
 			result.CACertificate = cert
-			if hasSAN {
+			if hostVerifiable {
 				result.RecommendedSSLMode = RDBMSSSLModeVerifyIdentity
 			} else {
 				result.RecommendedSSLMode = RDBMSSSLModeVerifyCA
@@ -1470,7 +1496,7 @@ type rdbmsDatabaseSQLStatementBuilder interface {
 // rdbmsDatabaseSQLFallbackEligible marks a rdbmsDatabaseManager driver whose CSP, unlike Tencent or
 // NCP, allows a direct SQL connection sufficient for a plain CREATE DATABASE ... CHARACTER SET ...
 // COLLATE ... -- but only after an instance-level opt-in CB-Spider has no way to verify or enable
-// itself (NHN Cloud's "DB 스키마 & 사용자 직접 제어" / "Direct Control" toggle, set in the NHN
+// itself (NHN Cloud's "Direct Control" toggle (DB schema & user control), set in the NHN
 // console; see NHN's RDBMSHandler.go). When the driver implements this and the caller requests
 // charset/collation, CreateRDBMSDatabase uses the generic SQL path (createDatabaseSQL) instead of
 // returning the usual "not supported" error. If the opt-in hasn't actually been enabled on the

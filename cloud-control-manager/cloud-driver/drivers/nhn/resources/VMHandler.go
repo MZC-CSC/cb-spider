@@ -146,7 +146,12 @@ func (vmHandler *NhnCloudVMHandler) StartVM(vmReqInfo irs.VMReqInfo) (irs.VMInfo
 		keyPairId = vmReqInfo.KeyPairIID.NameId
 	}
 	// Windows/Linux is resolved by the common-runtime (WindowsType); Public/MyImage both use the same userdata path.
-	if vmReqInfo.WindowsType {
+	if vmReqInfo.SkipDefaultUserSetup {
+		// No CB-Spider script (no cb-user template, no Windows password script): the VM keeps the
+		// image's native account; the KeyPair is injected natively through KeyName. UserData as-is.
+		userData := vmReqInfo.UserData
+		initUserData = &userData
+	} else if vmReqInfo.WindowsType {
 		var createErr error
 		initUserData, createErr = vmHandler.createWinInitUserData(vmReqInfo.VMUserPasswd)
 		if createErr != nil {
@@ -180,6 +185,9 @@ func (vmHandler *NhnCloudVMHandler) StartVM(vmReqInfo irs.VMReqInfo) (irs.VMInfo
 			{UUID: vmReqInfo.VpcIID.SystemId},
 		},
 		UserData: []byte(*initUserData), // Apply cloud-init script
+	}
+	if vmReqInfo.SkipDefaultUserSetup && vmReqInfo.UserData == "" {
+		serverCreateOpts.UserData = nil // no user data at all
 	}
 	if vmHandler.RegionInfo.TargetZone != "" {
 		serverCreateOpts.AvailabilityZone = vmHandler.RegionInfo.TargetZone
@@ -529,12 +537,16 @@ func (vmHandler *NhnCloudVMHandler) TerminateVM(vmIID irs.IID) (irs.VMStatus, er
 	cblogger.Info("NHN Cloud Driver: called TerminateVM()")
 	callLogInfo := getCallLogScheme(vmHandler.RegionInfo.Region, call.VM, vmIID.SystemId, "TerminateVM()")
 
-	server, err := vmHandler.GetVM(vmIID)
+	// Only the server ID and its public IP are needed here: a full GetVM also looks up the image,
+	// flavor, volumes, VPC, ports and security groups, and fails if e.g. the source image is gone.
+	server, err := vmHandler.getRawVM(vmIID)
 	if err != nil {
-		cblogger.Error(err.Error())
-		LoggingError(callLogInfo, err)
-		return irs.Failed, err
+		newErr := fmt.Errorf("failed to get the VM info : [%v]", err)
+		cblogger.Error(newErr.Error())
+		LoggingError(callLogInfo, newErr)
+		return irs.Failed, newErr
 	}
+	serverPublicIP := vmHandler.getVMPrimaryPublicIP(server)
 
 	allPages, err := floatingips.List(vmHandler.VMClient).AllPages()
 	if err != nil {
@@ -551,7 +563,7 @@ func (vmHandler *NhnCloudVMHandler) TerminateVM(vmIID irs.IID) (irs.VMStatus, er
 
 	var publicIPId string
 	for _, p := range publicIPList {
-		if strings.EqualFold(server.PublicIP, p.IP) {
+		if serverPublicIP != "" && strings.EqualFold(serverPublicIP, p.IP) {
 			publicIPId = p.ID
 			break
 		}
@@ -568,7 +580,7 @@ func (vmHandler *NhnCloudVMHandler) TerminateVM(vmIID irs.IID) (irs.VMStatus, er
 	}
 
 	start := call.Start()
-	err = servers.Delete(vmHandler.VMClient, server.IId.SystemId).ExtractErr()
+	err = servers.Delete(vmHandler.VMClient, server.ID).ExtractErr()
 	if err != nil {
 		newErr := fmt.Errorf("Failed to Terminate the VM!! : [%v] ", err)
 		cblogger.Error(newErr.Error())
@@ -578,6 +590,47 @@ func (vmHandler *NhnCloudVMHandler) TerminateVM(vmIID irs.IID) (irs.VMStatus, er
 	LoggingInfo(callLogInfo, start)
 
 	return irs.Terminating, nil
+}
+
+// getVMPrimaryPublicIP returns the VM's public IP the same way mappingVMInfo sets VMInfo.PublicIP:
+// the first floating IP of the first network interface, falling back to Nova's server.Addresses
+// when the live lookup is not available. It returns "" when the VM has no public IP.
+func (vmHandler *NhnCloudVMHandler) getVMPrimaryPublicIP(server servers.Server) string {
+	if allPages, err := attachinterfaces.List(vmHandler.VMClient, server.ID).AllPages(); err == nil {
+		if ifaces, err := attachinterfaces.ExtractInterfaces(allPages); err == nil && len(ifaces) > 0 {
+			fipPages, err := nhnl3fips.List(vmHandler.NetworkClient, nhnl3fips.ListOpts{PortID: ifaces[0].PortID}).AllPages()
+			if err == nil {
+				if fips, err := nhnl3fips.ExtractFloatingIPs(fipPages); err == nil {
+					for _, fip := range fips {
+						if fip.FloatingIP != "" {
+							return fip.FloatingIP
+						}
+					}
+					return ""
+				}
+			}
+		}
+	}
+
+	var publicIP string
+	for _, subnet := range server.Addresses {
+		addrs, ok := subnet.([]interface{})
+		if !ok {
+			continue
+		}
+		for _, addr := range addrs {
+			addrMap, ok := addr.(map[string]interface{})
+			if !ok {
+				continue
+			}
+			if addrMap["OS-EXT-IPS:type"] == "floating" {
+				if ip, ok := addrMap["addr"].(string); ok {
+					publicIP = ip
+				}
+			}
+		}
+	}
+	return publicIP
 }
 
 func (vmHandler *NhnCloudVMHandler) ListVMStatus() ([]*irs.VMStatusInfo, error) {
@@ -797,9 +850,6 @@ func getAvailabilityZoneFromAPI(computeClient *nhnsdk.ServiceClient, serverID st
 
 func (vmHandler *NhnCloudVMHandler) mappingVMInfo(server servers.Server) (irs.VMInfo, error) {
 	cblogger.Info("NHN Cloud Driver: called mappingVMInfo()")
-	// cblogger.Infof("\n\n### Server from NHN :")
-	// spew.Dump(server)
-	// cblogger.Infof("\n\n")
 
 	convertedTime, err := convertTimeToKTC(server.Created)
 	if err != nil {
@@ -819,7 +869,6 @@ func (vmHandler *NhnCloudVMHandler) mappingVMInfo(server servers.Server) (irs.VM
 			NameId:   server.KeyName,
 			SystemId: server.KeyName,
 		},
-		// VMUserPasswd:      "N/A",
 	}
 	vmInfo.StartTime = convertedTime
 
@@ -836,7 +885,7 @@ func (vmHandler *NhnCloudVMHandler) mappingVMInfo(server servers.Server) (irs.VM
 	}
 
 	// Image Info
-	imageId := server.Image["id"].(string)
+	imageId, _ := server.Image["id"].(string) // Image is nil for a boot-from-volume VM without ImageRef; the Get below then returns an error
 	nhnImage, err := comimages.Get(vmHandler.VMClient, imageId).Extract() // Caution!!) Wtih VMClient (Not Like ImageHandler)
 	if err != nil {
 		newErr := fmt.Errorf("Failed to Get the Image info from NHN Cloud!! : [%v] ", err)
@@ -873,9 +922,10 @@ func (vmHandler *NhnCloudVMHandler) mappingVMInfo(server servers.Server) (irs.VM
 
 			nhnVolume, err := volumes.Get(vmHandler.VolumeClient, volume.ID).Extract()
 			if err != nil {
-				newErr := fmt.Errorf("Failed to Get the Volume Info from NHN Cloud!! : [%v] ", err)
-				cblogger.Error(newErr.Error())
-				return irs.VMInfo{}, newErr
+				// A volume can be gone while the VM still lists it (e.g. during VM deletion):
+				// skip it instead of failing the whole GetVM (and so the VM entry in ListVM).
+				cblogger.Infof("Failed to Get the Volume [%s] from NHN Cloud, so skip it : [%v]", volume.ID, err)
+				continue
 			}
 			cblogger.Infof("# Volume Bootable: %s, VolumeType: %s, Size: %d, Name: %s", nhnVolume.Bootable, nhnVolume.VolumeType, nhnVolume.Size, nhnVolume.Name)
 			if nhnVolume.Bootable == "true" { // Only For 'Root' disk
@@ -1178,8 +1228,6 @@ func (vmHandler *NhnCloudVMHandler) createLinuxInitUserData(imageIID irs.IID, ke
 	fileStr := string(fileData)
 	fileStr = strings.ReplaceAll(fileStr, "{{username}}", DefaultVMUserName)
 	fileStr = strings.ReplaceAll(fileStr, "{{public_key}}", keyPair.PublicKey)
-	// cblogger.Info("\n# fileStr : ")
-	// spew.Dump(fileStr)
 
 	return &fileStr, nil
 }
@@ -1200,8 +1248,6 @@ func (vmHandler *NhnCloudVMHandler) createWinInitUserData(passWord string) (*str
 	fileStr := string(fileData)
 	fileStr = strings.ReplaceAll(fileStr, "{{username}}", DefaultWindowsUserName)
 	fileStr = strings.ReplaceAll(fileStr, "{{PASSWORD}}", passWord) // For Windows VM
-	// cblogger.Info("\n# fileStr : ")
-	// spew.Dump(fileStr)
 	return &fileStr, nil
 }
 

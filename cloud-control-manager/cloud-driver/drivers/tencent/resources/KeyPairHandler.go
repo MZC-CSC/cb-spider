@@ -66,8 +66,6 @@ func (keyPairHandler *TencentKeyPairHandler) ListKey() ([]*irs.KeyPairInfo, erro
 	for _, pair := range keyPairSet {
 		keyPairInfo, errKeyPair := ExtractKeyPairDescribeInfo(pair)
 		if errKeyPair != nil {
-			// 2021-10-27 이슈#480에 의해 Local Key 로직 제거
-			//cblogger.Infof("[%s] KeyPair는 Local에서 관리하는 대상이 아니기 때문에 Skip합니다.", *pair.KeyName)
 			cblogger.Error(errKeyPair.Error())
 			//return nil, errKeyPair
 		} else {
@@ -78,8 +76,7 @@ func (keyPairHandler *TencentKeyPairHandler) ListKey() ([]*irs.KeyPairInfo, erro
 	return keyPairList, nil
 }
 
-// 2021-10-27 이슈#480에 의해 Local Key 로직 제거
-// KeyPair 정보를 추출함
+// Extract the KeyPair info
 func ExtractKeyPairDescribeInfo(keyPair *cvm.KeyPair) (irs.KeyPairInfo, error) {
 	cblogger.Debug(keyPair)
 	keyPairInfo := irs.KeyPairInfo{
@@ -90,7 +87,7 @@ func ExtractKeyPairDescribeInfo(keyPair *cvm.KeyPair) (irs.KeyPairInfo, error) {
 		keyPairInfo.PrivateKey = *keyPair.PrivateKey
 	}
 
-	cblogger.Info(" keyPair.Tags", keyPair.Tags)
+	cblogger.Debug(" keyPair.Tags", keyPair.Tags)
 	if keyPair.Tags != nil {
 		var tagList []irs.KeyValue
 		for _, tag := range keyPair.Tags {
@@ -102,60 +99,19 @@ func ExtractKeyPairDescribeInfo(keyPair *cvm.KeyPair) (irs.KeyPairInfo, error) {
 		keyPairInfo.TagList = tagList
 	}
 
-	//PrivateKey는 최초 생성시에만 존재하며 조회 시에는 PrivateKey는 Nil임.
-	// if !reflect.ValueOf(keyPair.PrivateKey).IsNil() {
-	// 	keyPairInfo.PrivateKey = *keyPair.PrivateKey
-	// 	keyPairInfo.PublicKey = *keyPair.PublicKey
-	// }
-	//조회 용도
-
-	/* 2021-10-27 이슈#480에 의해 Local Key 로직 제거
-	// Local Keyfile 처리
-	keyPairPath := os.Getenv("CBSPIDER_ROOT") + CBKeyPairPath
-	hashString := strings.ReplaceAll(*keyPair.KeyId, ":", "") // 필요한 경우 리전 정보 추가하면 될 듯. 나중에 키 이름과 리전으로 암복호화를 진행하면 될 것같음.
-	privateKeyPath := keyPairPath + hashString + ".pem"
-	publicKeyPath := keyPairPath + hashString + ".pub"
-	//cblogger.Infof("hashString : [%s]", hashString)
-	cblogger.Debugf("[%s] ==> [%s]", keyPairInfo.IId.NameId, privateKeyPath)
-	cblogger.Debugf("[%s] ==> [%s]", keyPairInfo.IId.NameId, publicKeyPath)
-
-	// Private Key, Public Key 파일 정보 가져오기
-	privateKeyBytes, err := ioutil.ReadFile(privateKeyPath)
-	if err != nil {
-		cblogger.Errorf("[%s] KeyPair의 Local Private 파일 조회 실패", keyPairInfo.IId.NameId)
-		cblogger.Error(err)
-		return irs.KeyPairInfo{}, err
-	}
-
-	publicKeyBytes, err := ioutil.ReadFile(publicKeyPath)
-	if err != nil {
-		cblogger.Errorf("[%s] KeyPair의 Local Public 파일 조회 실패", keyPairInfo.IId.NameId)
-		cblogger.Error(err)
-		return irs.KeyPairInfo{}, err
-	}
-
-	keyPairInfo.PublicKey = string(publicKeyBytes)
-	keyPairInfo.PrivateKey = string(privateKeyBytes)
-	*/
-	// 2025-03-13 StructToKeyValueList 사용으로 변경
 	keyPairInfo.KeyValueList = irs.StructToKeyValueList(keyPair)
-	// keyValueList := []irs.KeyValue{
-	// 	{Key: "KeyId", Value: *keyPair.KeyId},
-	// 	//{Key: "KeyMaterial", Value: *keyPair.KeyMaterial},
-	// }
 
 	// keyPairInfo.KeyValueList = keyValueList
 
 	return keyPairInfo, nil
 }
 
-// 2021-10-27 이슈#480에 의해 Local Key 로직 제거
-// KeyPair 생성시 이름은 알파벳, 숫자 또는 밑줄 "_"만 지원
+// KeyPair names support only letters, digits and underscores ("_")
 func (keyPairHandler *TencentKeyPairHandler) CreateKey(keyPairReqInfo irs.KeyPairReqInfo) (irs.KeyPairInfo, error) {
 	cblogger.Info(keyPairReqInfo)
 
 	//=================================================
-	// 동일 이름 생성 방지 추가(cb-spider 요청 필수 기능)
+	// Prevent duplicate names (required by cb-spider)
 	//=================================================
 	isExist, errExist := keyPairHandler.isExist(keyPairReqInfo.IId.NameId)
 	if errExist != nil {
@@ -166,17 +122,6 @@ func (keyPairHandler *TencentKeyPairHandler) CreateKey(keyPairReqInfo irs.KeyPai
 		return irs.KeyPairInfo{}, errors.New("A keyPair with the name " + keyPairReqInfo.IId.NameId + " already exists.")
 	}
 
-	/* 2021-10-27 이슈#480에 의해 Local Key 로직 제거
-	keyPairPath := os.Getenv("CBSPIDER_ROOT") + CBKeyPairPath
-	cblogger.Infof("Getenv[CBSPIDER_ROOT] : [%s]", os.Getenv("CBSPIDER_ROOT"))
-	cblogger.Infof("CBKeyPairPath : [%s]", CBKeyPairPath)
-	cblogger.Infof("Final keyPairPath : [%s]", keyPairPath)
-
-	if err := keyPairHandler.CheckKeyPairFolder(keyPairPath); err != nil {
-		cblogger.Error(err)
-		return irs.KeyPairInfo{}, err
-	}
-	*/
 
 	// logger for HisCall
 	callogger := call.GetLogger("HISCALL")
@@ -222,59 +167,22 @@ func (keyPairHandler *TencentKeyPairHandler) CreateKey(keyPairReqInfo irs.KeyPai
 		cblogger.Error(err)
 		return irs.KeyPairInfo{}, err
 	}
-	//cblogger.Debug(response)
 	cblogger.Debug(response.ToJsonString())
 	callogger.Info(call.String(callLogInfo))
 
 	cblogger.Infof("Created key pair", *response.Response.KeyPair)
-	//cblogger.Debug(result)
 	keyPairInfo, errKeyPair := ExtractKeyPairDescribeInfo(response.Response.KeyPair)
 	if errKeyPair != nil {
 		cblogger.Error(errKeyPair.Error())
 		return irs.KeyPairInfo{}, errKeyPair
 	}
 
-	// keyPairInfo := irs.KeyPairInfo{
-	// 	//Name:        *result.KeyName,
-	// 	IId:        irs.IID{NameId: keyPairReqInfo.IId.NameId, SystemId: *response.Response.KeyPair.KeyId},
-	// 	PublicKey:  *response.Response.KeyPair.PublicKey,
-	// 	PrivateKey: *response.Response.KeyPair.PrivateKey,
-	// 	KeyValueList: []irs.KeyValue{
-	// 		{Key: "KeyId", Value: *response.Response.KeyPair.KeyId},
-	// 	},
-	// }
-
 	// //
 
-	//cblogger.Debug(keyPairInfo)
-
-	/* 2021-10-27 이슈#480에 의해 Local Key 로직 제거
-	//=============================
-	// 키 페어를 로컬 파일에 기록 함.
-	//=============================
-	hashString := strings.ReplaceAll(*response.Response.KeyPair.KeyId, ":", "") // 필요한 경우 리전 정보 추가하면 될 듯. 나중에 키 이름과 리전으로 암복호화를 진행하면 될 것같음.
-	savePrivateFileTo := keyPairPath + hashString + ".pem"
-	savePublicFileTo := keyPairPath + hashString + ".pub"
-	//cblogger.Infof("hashString : [%s]", hashString)
-	cblogger.Infof("savePrivateFileTo : [%s]", savePrivateFileTo)
-	cblogger.Infof("savePublicFileTo : [%s]", savePublicFileTo)
-
-	// 파일에 private Key를 쓴다
-	err = keypair.SaveKey([]byte(keyPairInfo.PrivateKey), savePrivateFileTo)
-	if err != nil {
-		return irs.KeyPairInfo{}, err
-	}
-
-	// 파일에 public Key를 쓴다
-	err = keypair.SaveKey([]byte(keyPairInfo.PublicKey), savePublicFileTo)
-	if err != nil {
-		return irs.KeyPairInfo{}, err
-	}
-	*/
 	return keyPairInfo, nil
 }
 
-// cb-spider 정책상 이름 기반으로 중복 생성을 막아야 함.
+// cb-spider policy: block duplicate creation by name
 func (keyPairHandler *TencentKeyPairHandler) isExist(chkName string) (bool, error) {
 	cblogger.Debugf("chkName : %s", chkName)
 
@@ -300,22 +208,10 @@ func (keyPairHandler *TencentKeyPairHandler) isExist(chkName string) (bool, erro
 	return true, nil
 }
 
-// 2021-10-27 이슈#480에 의해 Local Key 로직 제거
 func (keyPairHandler *TencentKeyPairHandler) GetKey(keyIID irs.IID) (irs.KeyPairInfo, error) {
 	//keyPairID := keyName
 	cblogger.Infof("keyName : [%s]", keyIID.SystemId)
 
-	/* 2021-10-27 이슈#480에 의해 Local Key 로직 제거
-	keyPairPath := os.Getenv("CBSPIDER_ROOT") + CBKeyPairPath
-	cblogger.Infof("Getenv[CBSPIDER_ROOT] : [%s]", os.Getenv("CBSPIDER_ROOT"))
-	cblogger.Infof("CBKeyPairPath : [%s]", CBKeyPairPath)
-	cblogger.Infof("Final keyPairPath : [%s]", keyPairPath)
-
-	if err := keyPairHandler.CheckKeyPairFolder(keyPairPath); err != nil {
-		cblogger.Error(err)
-		return irs.KeyPairInfo{}, err
-	}
-	*/
 
 	// logger for HisCall
 	callogger := call.GetLogger("HISCALL")
@@ -343,7 +239,6 @@ func (keyPairHandler *TencentKeyPairHandler) GetKey(keyIID irs.IID) (irs.KeyPair
 		cblogger.Error(err)
 		return irs.KeyPairInfo{}, err
 	}
-	//cblogger.Debug(response)
 	cblogger.Debug(response.ToJsonString())
 	callogger.Info(call.String(callLogInfo))
 
@@ -354,43 +249,14 @@ func (keyPairHandler *TencentKeyPairHandler) GetKey(keyIID irs.IID) (irs.KeyPair
 			return irs.KeyPairInfo{}, errKeyPair
 		}
 
-		//cblogger.Debug(keyPairInfo)
 		return keyPairInfo, nil
 	} else {
 		return irs.KeyPairInfo{}, fmt.Errorf("The KeyPair [%s] not found", keyIID.SystemId)
 	}
 }
 
-/* 2021-10-27 이슈#480에 의해 Local Key 로직 제거
-//Tencent의 경우 FingerPrint같은 고유 값을 조회할 수 없기 때문에 KeyId를 로컬 파일의 고유 키 값으로 이용함.
-func (keyPairHandler *TencentKeyPairHandler) GetLocalKeyId(keyIID irs.IID) (string, error) {
-	//삭제할 Local Keyfile을 찾기 위해 조회
-	request := cvm.NewDescribeKeyPairsRequest()
-	request.KeyIds = common.StringPtrs([]string{keyIID.SystemId})
-	response, err := keyPairHandler.Client.DescribeKeyPairs(request)
-	if err != nil {
-		cblogger.Error(err)
-		return "", err
-	}
-
-	if *response.Response.TotalCount > 0 {
-		return *response.Response.KeyPairSet[0].KeyId, nil
-	} else {
-		return "", errors.New("InvalidKeyPair.NotFound: The KeyPair " + keyIID.SystemId + " does not exist")
-	}
-}
-*/
-
-// 2021-10-27 이슈#480에 의해 Local Key 로직 제거
 func (keyPairHandler *TencentKeyPairHandler) DeleteKey(keyIID irs.IID) (bool, error) {
 	cblogger.Infof("Key pair requested for deletion: [%s]", keyIID.SystemId)
-
-	/* 2021-10-27 이슈#480에 의해 Local Key 로직 제거
-	keyPairId, errGet := keyPairHandler.GetLocalKeyId(keyIID)
-	if errGet != nil {
-		return false, errGet
-	}
-	*/
 
 	// logger for HisCall
 	callogger := call.GetLogger("HISCALL")
@@ -418,33 +284,9 @@ func (keyPairHandler *TencentKeyPairHandler) DeleteKey(keyIID irs.IID) (bool, er
 		cblogger.Error(err)
 		return false, err
 	}
-	//cblogger.Debug(response)
 	cblogger.Debug(response.ToJsonString())
 	callogger.Info(call.String(callLogInfo))
 
-	/* 2021-10-27 이슈#480에 의해 Local Key 로직 제거
-	//====================
-	// Local Keyfile 처리
-	//====================
-	keyPairPath := os.Getenv("CBSPIDER_ROOT") + CBKeyPairPath
-	cblogger.Infof("Getenv[CBSPIDER_ROOT] : [%s]", os.Getenv("CBSPIDER_ROOT"))
-	cblogger.Infof("CBKeyPairPath : [%s]", CBKeyPairPath)
-	cblogger.Infof("Final keyPairPath : [%s]", keyPairPath)
-
-	hashString := strings.ReplaceAll(keyPairId, ":", "") // 필요한 경우 리전 정보 추가하면 될 듯. 나중에 키 이름과 리전으로 암복호화를 진행하면 될 것같음.
-	privateKeyPath := keyPairPath + hashString + ".pem"
-	publicKeyPath := keyPairPath + hashString + ".pub"
-
-	// Private Key, Public Key 삭제
-	err = os.Remove(privateKeyPath)
-	if err != nil {
-		return false, err
-	}
-	err = os.Remove(publicKeyPath)
-	if err != nil {
-		return false, err
-	}
-	*/
 
 	return true, nil
 }

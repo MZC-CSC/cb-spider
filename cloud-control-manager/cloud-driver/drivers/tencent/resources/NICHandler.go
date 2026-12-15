@@ -109,7 +109,36 @@ func (h *TencentNICHandler) CreateNIC(nicReqInfo irs.NICReqInfo) (irs.NICInfo, e
 		return irs.NICInfo{}, fmt.Errorf("CreateNIC: empty response from Tencent API")
 	}
 
-	return h.toNICInfo(resp.Response.NetworkInterface), nil
+	// The new NIC starts in PENDING; a Delete/Attach in that state is rejected with
+	// UnsupportedOperation, so return only after it becomes AVAILABLE.
+	created := resp.Response.NetworkInterface
+	if created.NetworkInterfaceId != nil {
+		if nic := h.waitNICAvailable(*created.NetworkInterfaceId, 60*time.Second); nic != nil {
+			created = nic
+		}
+	}
+
+	return h.toNICInfo(created), nil
+}
+
+// waitNICAvailable polls until the NIC state is AVAILABLE and returns it. On a timeout or a
+// lookup error it returns nil (the NIC exists, so the caller still returns the created one).
+func (h *TencentNICHandler) waitNICAvailable(nicId string, timeout time.Duration) *tencentvpc.NetworkInterface {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		req := tencentvpc.NewDescribeNetworkInterfacesRequest()
+		req.NetworkInterfaceIds = []*string{common.StringPtr(nicId)}
+		resp, err := h.VPCClient.DescribeNetworkInterfaces(req)
+		if err == nil && len(resp.Response.NetworkInterfaceSet) > 0 {
+			nic := resp.Response.NetworkInterfaceSet[0]
+			if nic.State != nil && *nic.State == "AVAILABLE" {
+				return nic
+			}
+		}
+		time.Sleep(2 * time.Second)
+	}
+	cblogger.Warnf("CreateNIC: NIC %s did not become AVAILABLE within %v", nicId, timeout)
+	return nil
 }
 
 // ListNIC returns all NICs in the region.
@@ -192,7 +221,51 @@ func (h *TencentNICHandler) DeleteNIC(nicIID irs.IID) (bool, error) {
 	}
 	LoggingInfo(hiscallInfo, start)
 
+	// DeleteNetworkInterface is asynchronous (DELETING): wait until the NIC is no longer listed, so
+	// that a following delete of the subnet or VPC does not fail on the NIC still holding an IP.
+	err = waitUntil("the deletion of the NIC "+nicIID.SystemId, deleteWaitTimeout, deleteWaitInterval, func() (bool, error) {
+		nic, err := h.describeNIC(nicIID.SystemId)
+		if err != nil {
+			if isTencentNotFoundError(err) {
+				return true, nil
+			}
+			return false, err
+		}
+		return nic == nil, nil
+	})
+	if err != nil {
+		cblogger.Error(err)
+		return false, err
+	}
+
 	return true, nil
+}
+
+// describeNIC returns the NIC, or nil if it is not listed.
+func (h *TencentNICHandler) describeNIC(nicId string) (*tencentvpc.NetworkInterface, error) {
+	req := tencentvpc.NewDescribeNetworkInterfacesRequest()
+	req.NetworkInterfaceIds = []*string{common.StringPtr(nicId)}
+	resp, err := h.VPCClient.DescribeNetworkInterfaces(req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.Response == nil {
+		return nil, fmt.Errorf("empty DescribeNetworkInterfaces response")
+	}
+	for _, nic := range resp.Response.NetworkInterfaceSet {
+		if nic != nil && nic.NetworkInterfaceId != nil && *nic.NetworkInterfaceId == nicId {
+			return nic, nil
+		}
+	}
+	return nil, nil
+}
+
+// isNICDetached reports whether the NIC is AVAILABLE and bound to no instance.
+func isNICDetached(nic *tencentvpc.NetworkInterface) bool {
+	if nic.State == nil || *nic.State != "AVAILABLE" {
+		return false
+	}
+	return nic.Attachment == nil || nic.Attachment.InstanceId == nil || *nic.Attachment.InstanceId == ""
 }
 
 // AttachNIC attaches a NIC to a VM instance.
@@ -251,19 +324,23 @@ func (h *TencentNICHandler) DetachNIC(nicIID irs.IID) (bool, error) {
 		return false, err
 	}
 
-	// Tencent DetachNetworkInterface is asynchronous — poll until NIC status becomes AVAILABLE.
-	for i := 0; i < 30; i++ {
-		time.Sleep(3 * time.Second)
-		info, pollErr := h.GetNIC(nicIID)
-		if pollErr != nil {
-			continue
-		}
-		if info.Status == irs.NICAvailable {
-			break
-		}
-	}
-
 	LoggingInfo(hiscallInfo, start)
+
+	// Tencent DetachNetworkInterface is asynchronous: wait until the NIC is AVAILABLE and unbound.
+	err = waitUntil("the detachment of the NIC "+nicIID.SystemId, detachWaitTimeout, detachWaitInterval, func() (bool, error) {
+		nic, err := h.describeNIC(nicIID.SystemId)
+		if err != nil {
+			return false, err
+		}
+		if nic == nil {
+			return false, stopWaiting(fmt.Errorf("the NIC %s disappeared while detaching", nicIID.SystemId))
+		}
+		return isNICDetached(nic), nil
+	})
+	if err != nil {
+		cblogger.Error(err)
+		return false, err
+	}
 	return true, nil
 }
 

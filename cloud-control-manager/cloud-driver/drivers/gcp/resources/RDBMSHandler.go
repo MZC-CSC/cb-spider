@@ -396,10 +396,14 @@ func (handler *GCPRDBMSHandler) CreateRDBMS(rdbmsReqInfo irs.RDBMSInfo) (irs.RDB
 	}
 
 	// Edition: N2 (db-perf-optimized-N-*) and C4A (db-c4a-highmem-*) require ENTERPRISE_PLUS.
-	// N4 (db-custom-N4-*) and Shared/Dedicated core (db-custom-*) use ENTERPRISE (default).
+	// Every other tier (N4 db-custom-N4-*, Shared/Dedicated core db-custom-*, db-n1-*, db-f1/g1-*)
+	// is an ENTERPRISE tier. Set ENTERPRISE explicitly: for MySQL 8.4 and later an empty edition
+	// defaults to ENTERPRISE_PLUS, which rejects these tiers.
 	if strings.HasPrefix(rdbmsReqInfo.DBSpec, "db-perf-optimized") ||
 		strings.HasPrefix(rdbmsReqInfo.DBSpec, "db-c4a") {
 		settings.Edition = "ENTERPRISE_PLUS"
+	} else {
+		settings.Edition = "ENTERPRISE"
 	}
 
 	// Storage Type:
@@ -676,12 +680,22 @@ func (handler *GCPRDBMSHandler) waitForOperation(projectId, opName string) error
 	maxWait := 30 * time.Minute
 	pollInterval := 15 * time.Second
 	deadline := time.Now().Add(maxWait)
+	// tolerate a few transient lookup errors in a row instead of failing on the first one
+	const maxPollErrors = 3
+	pollErrs := 0
 
 	for time.Now().Before(deadline) {
 		op, err := handler.Client.Operations.Get(projectId, opName).Do()
 		if err != nil {
-			return err
+			pollErrs++
+			if pollErrs >= maxPollErrors {
+				return fmt.Errorf("failed to get operation %s %d times in a row: %w", opName, pollErrs, err)
+			}
+			cblogger.Warnf("[GCP RDBMS] failed to get operation %s, retrying: %v", opName, err)
+			time.Sleep(pollInterval)
+			continue
 		}
+		pollErrs = 0
 		if op.Status == "DONE" {
 			if op.Error != nil && len(op.Error.Errors) > 0 {
 				return fmt.Errorf("operation failed: %s", op.Error.Errors[0].Message)

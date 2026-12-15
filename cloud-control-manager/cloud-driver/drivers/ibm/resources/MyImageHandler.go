@@ -71,6 +71,11 @@ type IbmMyImageHandler struct {
 
 const DEV = "-dev-"
 
+// sourceVMUserTagPrefix is the user tag recording the source VM ID on each snapshot of a MyImage.
+// IBM snapshots have no source-instance field, so without it the source VM could only be traced
+// through the source volume, which is gone once the VM (and its boot volume) is deleted.
+const sourceVMUserTagPrefix = "cb-source-vm-id:"
+
 func (myImageHandler *IbmMyImageHandler) SnapshotVM(snapshotReqInfo irs.MyImageInfo) (irs.MyImageInfo, error) {
 	hiscallInfo := GetCallLogScheme(myImageHandler.Region, call.MYIMAGE, snapshotReqInfo.IId.NameId, "SnapshotVM()")
 
@@ -97,6 +102,7 @@ func (myImageHandler *IbmMyImageHandler) SnapshotVM(snapshotReqInfo irs.MyImageI
 
 	start := call.Start()
 	mountIndex := 0
+	var createdSnapshotIDs []string
 	for _, attachedDisk := range (*attachedDiskList).VolumeAttachments {
 		mountIndex++
 		snapshotName := fmt.Sprintf("%s%s%d", snapshotReqInfo.IId.NameId, DEV, mountIndex)
@@ -106,13 +112,20 @@ func (myImageHandler *IbmMyImageHandler) SnapshotVM(snapshotReqInfo irs.MyImageI
 				ID: attachedDisk.Volume.ID,
 			},
 		}
+		if snapshotReqInfo.SourceVM.SystemId != "" {
+			snapshotPrototype.UserTags = []string{sourceVMUserTagPrefix + snapshotReqInfo.SourceVM.SystemId}
+		}
 		createSnapshotOptions := myImageHandler.VpcService.NewCreateSnapshotOptions(snapshotPrototype)
-		_, _, createSnapshotErr := myImageHandler.VpcService.CreateSnapshotWithContext(myImageHandler.Ctx, createSnapshotOptions)
+		createdSnapshot, _, createSnapshotErr := myImageHandler.VpcService.CreateSnapshotWithContext(myImageHandler.Ctx, createSnapshotOptions)
 		if createSnapshotErr != nil {
 			createErr := errors.New(fmt.Sprintf("Failed to SnapshotVM VM. err = %s", createSnapshotErr.Error()))
 			cblogger.Error(createErr.Error())
 			LoggingError(hiscallInfo, createErr)
+			myImageHandler.deleteSnapshotsBestEffort(createdSnapshotIDs) // do not leave the snapshots of the other volumes
 			return irs.MyImageInfo{}, createErr
+		}
+		if createdSnapshot != nil && createdSnapshot.ID != nil {
+			createdSnapshotIDs = append(createdSnapshotIDs, *createdSnapshot.ID)
 		}
 	}
 	LoggingInfo(hiscallInfo, start)
@@ -195,7 +208,9 @@ func (myImageHandler *IbmMyImageHandler) ListMyImage() ([]*irs.MyImageInfo, erro
 			return nil, createErr
 		}
 
-		tags, err := tagHandler.ListTag(irs.MYIMAGE, myImage.IId)
+		// The MyImage CRN is the CRN of its bootable snapshot (SystemId), which is in this group.
+		// Passing it skips getCRN(), which lists all snapshots again for every MyImage.
+		tags, err := listTagWithKnownCRN(&tagHandler, irs.MYIMAGE, myImage.IId, snapshotCRN(associatedSnapshots, myImage.IId.SystemId))
 		if err != nil {
 			cblogger.Warn("Failed to get tags of the MyImage (" + myImage.IId.NameId + "). err = " + err.Error())
 		}
@@ -279,21 +294,7 @@ func (myImageHandler *IbmMyImageHandler) GetMyImage(myImageIID irs.IID) (irs.MyI
 	}
 
 	if myImageFound {
-		tagHandler := IbmTagHandler{
-			Region:         myImageHandler.Region,
-			CredentialInfo: myImageHandler.CredentialInfo,
-			VpcService:     myImageHandler.VpcService,
-			Ctx:            myImageHandler.Ctx,
-			SearchService:  myImageHandler.SearchService,
-		}
-
-		tags, err := tagHandler.ListTag(irs.MYIMAGE, myImage.IId)
-		if err != nil {
-			cblogger.Warn("Failed to get tags of the MyImage (" + myImageIID.NameId + "). err = " + err.Error())
-		}
-
-		myImage.TagList = tags
-
+		// TagList is already filled by ListMyImage() above, so the tags are not listed again.
 		return *myImage, nil
 	}
 
@@ -343,12 +344,22 @@ func (myImageHandler *IbmMyImageHandler) ToISRMyImage(snapshotList []vpcv1.Snaps
 			getVolumeOptions := vpcv1.GetVolumeOptions{
 				ID: snapshot.SourceVolume.ID,
 			}
-			rawSourceVolume, _, getSourceVolumeErr := myImageHandler.VpcService.GetVolumeWithContext(myImageHandler.Ctx, &getVolumeOptions)
-			sourceVmNameId = "Deleted"
-			sourceVmSystemId = "Deleted"
-			if getSourceVolumeErr == nil && len((*rawSourceVolume).VolumeAttachments) != 0 {
-				sourceVmNameId = *(*rawSourceVolume).VolumeAttachments[0].Instance.Name
-				sourceVmSystemId = *(*rawSourceVolume).VolumeAttachments[0].Instance.ID
+			// The source VM ID recorded at creation (user tag) is kept after the VM is deleted.
+			// Older MyImages without the tag fall back to tracing the source volume's current attachment.
+			for _, userTag := range snapshot.UserTags {
+				if strings.HasPrefix(userTag, sourceVMUserTagPrefix) {
+					sourceVmSystemId = strings.TrimPrefix(userTag, sourceVMUserTagPrefix)
+					sourceVmNameId = sourceVmSystemId
+				}
+			}
+			if sourceVmSystemId == "" {
+				rawSourceVolume, _, getSourceVolumeErr := myImageHandler.VpcService.GetVolumeWithContext(myImageHandler.Ctx, &getVolumeOptions)
+				sourceVmNameId = "Deleted"
+				sourceVmSystemId = "Deleted"
+				if getSourceVolumeErr == nil && len((*rawSourceVolume).VolumeAttachments) != 0 {
+					sourceVmNameId = *(*rawSourceVolume).VolumeAttachments[0].Instance.Name
+					sourceVmSystemId = *(*rawSourceVolume).VolumeAttachments[0].Instance.ID
+				}
 			}
 
 			myImageCreatedTime = time.Time(*snapshot.CreatedAt).Local()
@@ -406,19 +417,48 @@ func (myImageHandler *IbmMyImageHandler) cleanSnapshotByMyImage(myImageIID irs.I
 		myImageNameId = myImageIID.NameId
 	}
 
-	if myImageNameId != "" {
-		for _, snapshot := range snapshots {
-			parsed := strings.Split(*snapshot.Name, DEV)[0]
-			if parsed == myImageNameId {
-				deleteSnapshotOptions := vpcv1.DeleteSnapshotOptions{
-					ID: snapshot.ID,
-				}
-				myImageHandler.VpcService.DeleteSnapshotWithContext(myImageHandler.Ctx, &deleteSnapshotOptions)
+	if myImageNameId == "" {
+		return nil
+	}
+
+	// Request the deletion of every snapshot of the MyImage first, then wait for all of them.
+	var deleteErrs []error
+	var requestedIDs []string
+	for _, snapshot := range snapshots {
+		parsed := strings.Split(*snapshot.Name, DEV)[0]
+		if parsed == myImageNameId {
+			deleteSnapshotOptions := vpcv1.DeleteSnapshotOptions{
+				ID: snapshot.ID,
 			}
+			res, err := myImageHandler.VpcService.DeleteSnapshotWithContext(myImageHandler.Ctx, &deleteSnapshotOptions)
+			if err != nil {
+				if isIbmHTTPNotFound(res) {
+					continue // already gone
+				}
+				deleteErrs = append(deleteErrs, fmt.Errorf("failed to delete snapshot %s: %w", *snapshot.ID, err))
+				continue
+			}
+			requestedIDs = append(requestedIDs, *snapshot.ID)
 		}
 	}
 
-	return nil
+	// Snapshots are deleted asynchronously ('deleting'); wait until each one is gone (404).
+	for _, id := range requestedIDs {
+		snapshotID := id
+		err := waitUntilIbmResourceGone("snapshot", snapshotID, ibmDeleteWaitTimeout, ibmWaitInterval,
+			func() (string, *core.DetailedResponse, error) {
+				snapshot, res, err := myImageHandler.VpcService.GetSnapshotWithContext(myImageHandler.Ctx, &vpcv1.GetSnapshotOptions{ID: &snapshotID})
+				if err != nil {
+					return "", res, err
+				}
+				return core.StringNilMapper(snapshot.LifecycleState), res, nil
+			})
+		if err != nil {
+			deleteErrs = append(deleteErrs, err)
+		}
+	}
+
+	return errors.Join(deleteErrs...)
 }
 
 func getSnapshotStatus(status string) irs.MyImageStatus {
@@ -499,4 +539,24 @@ func (myImageHandler *IbmMyImageHandler) ListIID() ([]*irs.IID, error) {
 	LoggingInfo(hiscallInfo, start)
 
 	return iidList, nil
+}
+
+// snapshotCRN returns the CRN of the snapshot whose ID is snapshotID in the list, or nil.
+func snapshotCRN(snapshots []vpcv1.Snapshot, snapshotID string) *string {
+	for _, snapshot := range snapshots {
+		if snapshot.ID != nil && *snapshot.ID == snapshotID {
+			return snapshot.CRN
+		}
+	}
+	return nil
+}
+
+// deleteSnapshotsBestEffort deletes the given snapshots, only logging failures (used for cleanup).
+func (myImageHandler *IbmMyImageHandler) deleteSnapshotsBestEffort(snapshotIDs []string) {
+	for _, id := range snapshotIDs {
+		snapshotID := id
+		if _, err := myImageHandler.VpcService.DeleteSnapshotWithContext(myImageHandler.Ctx, &vpcv1.DeleteSnapshotOptions{ID: &snapshotID}); err != nil {
+			cblogger.Errorf("Failed to clean up the snapshot [%s] : %v", snapshotID, err)
+		}
+	}
 }

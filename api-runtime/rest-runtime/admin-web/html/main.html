@@ -2,6 +2,9 @@
 <html lang="en">
 <head>
     <meta charset="UTF-8">
+    <!-- the host of the progress boxes of all pages (see static/js/task-box.js) -->
+    <script>window.TASK_HOST = true;</script>
+    <script src="/spider/adminweb/static/js/task-box.js"></script>
     <title>CB-Spider Admin Web Tool</title>
     <link rel="icon" type="image/png" href="/spider/adminweb/images/logo.png">
     <style>
@@ -119,6 +122,52 @@
             padding: 0;
             color: #888;
         }
+        .multi-conn-badge {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            margin-left: 0.5cm;
+            padding: 3px 4px 3px 11px;
+            background-color: #fff3e0;
+            color: #b35c00;
+            border: 1px solid #f0c98a;
+            border-radius: 14px;
+            font-size: 13px;
+            font-weight: bold;
+            white-space: nowrap;
+        }
+        .multi-conn-badge.hidden {
+            display: none;
+        }
+        /* the badge always comes first, so its position does not depend on the (empty or not) items after it */
+        .multi-conn-badge {
+            order: -1;
+        }
+        /* multi mode narrowed to one connection: the badge, then that connection's info, smaller */
+        .connection-info.multi-focus img {
+            height: 22px;
+            margin-left: 2px;
+        }
+        .connection-info.multi-focus .digital-font {
+            font-size: 11px;
+        }
+        .connection-info.multi-focus .conn-name {
+            font-size: 11px;
+        }
+        .multi-conn-clear {
+            border: none;
+            background: none;
+            color: inherit;
+            font-size: 14px;
+            font-weight: bold;
+            line-height: 1;
+            padding: 3px 6px;
+            border-radius: 50%;
+            cursor: pointer;
+        }
+        .multi-conn-clear:hover {
+            background-color: #ffe0b2;
+        }
         .menu-bar {
             font-size: 0;
         }
@@ -153,6 +202,12 @@
         .hidden {
             display: none;
         }
+        .top-menu.page-title-only #selectedConfigName,
+        .top-menu.page-title-only #selectedProvider,
+        .top-menu.page-title-only #selectedRegion,
+        .top-menu.page-title-only .dynamic-menu {
+            display: none;
+        }
         .selectedConfigName {
             margin-left: 0.5cm;
             color: #08aab0; 
@@ -164,33 +219,78 @@
             line-height: 1;
             text-align: center;
         }
+        .mini-dash {
+            position: fixed; z-index: 1500; display: flex; flex-direction: column; box-sizing: border-box;
+            background: #fff; border: 1px solid #94a3b8; border-radius: 10px; overflow: hidden;
+            box-shadow: 0 10px 30px rgba(15, 23, 42, 0.28); min-width: 220px; min-height: 140px;
+        }
+        .mini-dash-bar {
+            flex: 0 0 auto; display: flex; align-items: center; justify-content: space-between;
+            padding: 4px 6px 4px 10px; background: #1e293b; color: #fff; font-size: 12px; cursor: move; user-select: none;
+        }
+        .mini-dash-btns button {
+            background: transparent; border: none; color: #cbd5e1; font-size: 13px; cursor: pointer; padding: 0 5px;
+        }
+        .mini-dash-btns button:hover { color: #fff; }
+        .mini-dash-btns button.on { color: #7dd3fc; }
+        .mini-dash-body { position: relative; flex: 1 1 auto; overflow: hidden; }
+        .mini-dash-body iframe { position: absolute; top: 0; left: 0; transform-origin: 0 0; border: none; height: auto; }
+        .mini-dash-shield { display: none; position: absolute; inset: 0; }
+        /* resize handles: 6px edges, 12px corners (on top of the content) */
+        .mini-rs { position: absolute; z-index: 2; }
+        .mini-rs.n, .mini-rs.s { left: 12px; right: 12px; height: 6px; cursor: ns-resize; }
+        .mini-rs.e, .mini-rs.w { top: 12px; bottom: 12px; width: 6px; cursor: ew-resize; }
+        .mini-rs.n { top: 0; } .mini-rs.s { bottom: 0; } .mini-rs.e { right: 0; } .mini-rs.w { left: 0; }
+        .mini-rs.ne, .mini-rs.nw, .mini-rs.se, .mini-rs.sw { width: 12px; height: 12px; }
+        .mini-rs.ne { top: 0; right: 0; cursor: nesw-resize; } .mini-rs.sw { bottom: 0; left: 0; cursor: nesw-resize; }
+        .mini-rs.nw { top: 0; left: 0; cursor: nwse-resize; }  .mini-rs.se { bottom: 0; right: 0; cursor: nwse-resize; }
+        .mini-rs.se::after { content: ''; position: absolute; right: 3px; bottom: 3px; width: 7px; height: 7px;
+                             border-right: 2px solid #94a3b8; border-bottom: 2px solid #94a3b8; }
         .separator {
             height: 25px;
             border-left: 1px solid #ccc;
         }
-        .progress-bar {
+        /* page loading: a box at the bottom center of the page (same look as the task boxes of task-box.js) */
+        .page-loading {
             position: absolute;
-            top: 50%;
+            bottom: 12px;
             left: 50%;
-            transform: translate(-50%, -50%);
-            width: 50%;
-            height: 30px;
-            background-color: #e2e0e0;
-            border: 1px solid #bdbdbd;
-            border-radius: 5px;
-            overflow: hidden;
+            transform: translateX(-50%);
+            z-index: 1500;
             display: none;
+            align-items: center;
+            gap: 8px;
+            padding: 7px 10px;
+            border-radius: 8px;
+            border: 1px solid #93c5fd;
+            background: #eff6ff;
+            color: #1e3a8a;
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+            font-size: 12px;
+            line-height: 1.35;
+            white-space: nowrap;
+            box-shadow: 0 2px 8px rgba(15, 23, 42, 0.15);
+            pointer-events: none;
         }
-        .progress-bar-inner {
-            height: 100%;
-            width: 0;
-            background-color: #cdcaca;
-            animation: progress-animation 2s linear infinite;
+        .page-loading.shown { display: flex; }
+        .page-loading { transition: opacity 0.3s; }
+        .page-loading.fade { opacity: 0; }
+        .page-loading-icon { display: none; flex: none; width: 14px; height: 14px; align-items: center;
+            justify-content: center; font-weight: 800; color: #2563eb; }
+        .page-loading.done .page-loading-spin { display: none; }
+        .page-loading.done .page-loading-icon { display: flex; }
+        .page-loading-spin {
+            flex: none;
+            width: 14px;
+            height: 14px;
+            border-radius: 50%;
+            border: 2.5px solid #bfdbfe;
+            border-top-color: #2563eb;
+            box-sizing: border-box;
+            animation: page-loading-spin 0.8s linear infinite;
         }
-        @keyframes progress-animation {
-            0% { width: 0%; }
-            100% { width: 100%; }
-        }
+        .page-loading-time { opacity: 0.7; font-variant-numeric: tabular-nums; }
+        @keyframes page-loading-spin { to { transform: rotate(360deg); } }
         .error-message {
             position: absolute;
             top: 10%;
@@ -391,15 +491,135 @@
         #apiModeBadgeLogin {
             margin: 10px auto 12px auto; /* keep a little space above the copyright divider */
         }
+        .auto-play-btn {
+            margin-left: 4px;
+            padding: 2px 9px;
+            border: 1px solid #b35c00;
+            border-radius: 11px;
+            background-color: #fff;
+            color: #b35c00;
+            font-size: 12px;
+            font-weight: bold;
+            cursor: pointer;
+        }
+        .auto-play-btn:hover:not(:disabled) { background-color: #b35c00; color: #fff; }
+        .auto-play-btn:disabled { opacity: 0.5; cursor: default; }
+        .auto-play-btn { font-family: Arial, sans-serif; line-height: 16px; }
+        .auto-play-settings-btn { padding: 2px 6px; display: inline-flex; align-items: center; }
+        .auto-play-settings-btn svg { pointer-events: none; display: block; }
+        .auto-play-settings, .auto-play-panel { font-family: Arial, sans-serif; }
+        .auto-play-settings {
+            position: fixed;
+            z-index: 3000;
+            width: 280px;
+            padding: 10px 12px;
+            background-color: #fff;
+            border: 1px solid #f0c98a;
+            border-radius: 8px;
+            box-shadow: 0 4px 16px rgba(0, 0, 0, 0.2);
+            font-size: 13px;
+        }
+        .auto-play-settings.hidden { display: none; }
+        #autoPlaySettingsList { margin: 8px 0 6px; }
+        #autoPlaySettingsList label { display: block; padding: 2px 0; cursor: pointer; white-space: nowrap; }
+        .auto-play-settings-note { font-size: 11px; color: #888; }
+        .auto-play-settings-actions { display: inline-flex; gap: 4px; }
+        .auto-play-panel {
+            position: fixed;
+            right: 16px;
+            bottom: 16px;
+            z-index: 3000;
+            width: 380px;
+            padding: 10px 12px;
+            background-color: #fff;
+            border: 1px solid #f0c98a;
+            border-radius: 8px;
+            box-shadow: 0 4px 16px rgba(0, 0, 0, 0.2);
+            font-size: 13px;
+        }
+        .auto-play-panel.hidden { display: none; }
+        .auto-play-head { display: flex; justify-content: space-between; align-items: center; color: #b35c00; }
+        .auto-play-panel ol { margin: 8px 0 4px 18px; padding: 0; }
+        .auto-play-panel li { margin: 2px 0; color: #888; }
+        .auto-play-panel li.running { color: #0645AD; font-weight: bold; }
+        .auto-play-panel li.done { color: #1a7f37; }
+        .auto-play-panel li.partial { color: #b35c00; }
+        .auto-play-panel li.failed { color: #c62828; font-weight: bold; }
+        .auto-play-panel pre {
+            max-height: 160px;
+            overflow-y: auto;
+            margin: 4px 0 0;
+            white-space: pre-wrap;
+            font-size: 11px;
+            color: #c62828;
+        }
+        .auto-play-panel pre:empty { display: none; }
     </style>
 
 <script>
-    function updateTopMenu(configName, provider, region) {
+    // Top-left text while no connection is selected (left_menu checks data-noconn, not this text):
+    //   Home → nothing, pages below → their title (moved up from the page), others → the prompt.
+    // The page's own title is always hidden: the top-left shows the connection info when a
+    // connection is selected, or the page title when none is.
+    const PAGE_TITLES = [
+        { re: /\/adminweb\/body_frame$/,                    title: '',                               always: true },
+        { re: /\/adminweb\/dashboard$/,                     title: 'Multi-Cloud Dashboard',          sel: '.fixed-header > h1', always: true },
+        { re: /\/adminweb\/(topology-all|topology\/[^/]+)$/, title: 'Multi-Cloud Resource Topology', sel: '.header-left h1', always: true },
+    ];
+    let _statelessMode = false;
+    function bodyFramePath() {
+        try {
+            return document.querySelector('iframe[name="body_frame"]').contentWindow.location.pathname.replace(/\/+$/, '');
+        } catch (e) { return ''; }
+    }
+    function currentPage() {
+        const path = bodyFramePath();
+        return PAGE_TITLES.find(p => p.re.test(path)) || null;
+    }
+    function hidePageTitle(page) {
+        if (!page || !page.sel) return;
+        try {
+            const win = document.querySelector('iframe[name="body_frame"]').contentWindow;
+            const h1 = win.document.querySelector(page.sel);
+            if (!h1) return;
+            h1.style.display = 'none';
+            // move the content up by the header's new height (dashboard's own offset sync;
+            // the topology page follows its header height by itself)
+            if (typeof win.syncContentOffset === 'function') win.syncContentOffset();
+        } catch (e) {}
+    }
+    // A page with always: true (Home, Dashboard, Topology) shows only its title at the top-left (Home: nothing),
+    // also when a connection is selected: these pages are not about one connection. The selected connection
+    // is kept (and still used by the left menu), only not shown there.
+    function syncPageTitleOnly(page) {
+        const titleOnly = !!(page && page.always);
+        document.querySelector('.top-menu').classList.toggle('page-title-only', titleOnly);
+        document.getElementById('pageTitleOnly').innerHTML = titleOnly && page.title ? `<h1 class="selectedConfigName">${page.title}</h1>` : '';
+    }
+
+    function refreshNoConnTitle() {
+        const page = currentPage();
+        hidePageTitle(page);
+        syncPageTitleOnly(page);
+        const el = document.getElementById('selectedConfigName');
+        if (!el || el.dataset.noconn !== '1' || _statelessMode) return;
+        const path = bodyFramePath();
+        // still loading (about:blank / unknown) or Home → nothing, so the prompt never flashes on Home
+        let text = '';
+        if (page) text = page.title;
+        else if (getMultiConnections()) text = '';    // the Multi badge is shown instead
+        else if (/\/adminweb\/./.test(path) && !/\/adminweb\/body_frame$/.test(path)) text = 'Please select a connection first.';
+        el.innerHTML = text ? `<h1 class="selectedConfigName">${text}</h1>` : '';
+    }
+
+    // persist=false shows the connection without making it the selected one (multi-connection focus)
+    function updateTopMenu(configName, provider, region, persist = true) {
         const selectedConfigNameElement = document.getElementById('selectedConfigName');
         const topMenuRight = document.querySelector('.top-menu-right');
         if (!provider || provider === 'None') {
-            selectedConfigNameElement.innerHTML = '<h1 class="selectedConfigName">Please select a connection first.</h1>';
+            selectedConfigNameElement.dataset.noconn = '1';
             selectedConfigNameElement.classList.remove('hidden');
+            refreshNoConnTitle();
             document.getElementById('selectedProvider').innerHTML = '';
             document.getElementById('selectedRegion').innerHTML = '';
             document.querySelector('.dynamic-menu').innerHTML = '';
@@ -407,6 +627,7 @@
             const providerImg = `<img src="/spider/adminweb/images/${provider.toLowerCase()}.png" alt="${configName}" title="${configName}">`;
             selectedConfigNameElement.innerHTML = configName;
             selectedConfigNameElement.classList.add('hidden');
+            delete selectedConfigNameElement.dataset.noconn;
             document.getElementById('selectedProvider').innerHTML = providerImg;
             document.getElementById('selectedRegion').innerHTML = '<div class="digital-font">' +
                                                                     '<div class="region-text">' + region + '</div>' +
@@ -443,19 +664,60 @@
             `;
             document.querySelector('.dynamic-menu').innerHTML = dynamicMenuHtml;
         }
+        if (!persist) return;
         sessionStorage.setItem('selectedConfigName', configName);
         sessionStorage.setItem('selectedProvider', provider);
         sessionStorage.setItem('selectedRegion', region);
     }
 
+    // page loading box (bottom center of the page) with the elapsed time.
+    // Shown only when the page takes a while (it calls the CSP): pages served from the Spider server alone
+    // (Connection, Driver, Credential, Region, ...) load before the delay and never show it.
+    // When the page is loaded, the box shows "✓ Loaded page" with the final time for a moment, then fades out.
+    const PAGE_LOADING_DELAY = 400;   // ms before the box is shown
+    const PAGE_LOADED_LINGER = 1000;  // ms the result stays
+    let pageLoadingTimer = null, pageLoadingDelay = null, pageLoadingLinger = null, pageLoadingStart = 0;
     function showProgressBar() {
-        const progressBar = document.querySelector('.progress-bar');
-        progressBar.style.display = 'block';
+        const box = document.querySelector('.page-loading');
+        if (!box || pageLoadingDelay) return;
+        if (box.classList.contains('shown') && !box.classList.contains('done')) return;   // already loading
+        // a new load while the last result is still shown: start over
+        clearTimeout(pageLoadingLinger);
+        pageLoadingLinger = null;
+        box.classList.remove('shown', 'done', 'fade');
+        pageLoadingStart = Date.now();
+        pageLoadingDelay = setTimeout(() => {
+            pageLoadingDelay = null;
+            box.querySelector('.page-loading-text').textContent = 'Loading page…';
+            pageLoadingTick();
+            clearInterval(pageLoadingTimer);
+            pageLoadingTimer = setInterval(pageLoadingTick, 100);
+            box.classList.add('shown');
+        }, PAGE_LOADING_DELAY);
+    }
+
+    function pageLoadingTick() {
+        const time = document.querySelector('.page-loading .page-loading-time');
+        if (time) time.textContent = `${((Date.now() - pageLoadingStart) / 1000).toFixed(1)}s`;
     }
 
     function hideProgressBar() {
-        const progressBar = document.querySelector('.progress-bar');
-        progressBar.style.display = 'none';
+        const box = document.querySelector('.page-loading');
+        clearTimeout(pageLoadingDelay);
+        pageLoadingDelay = null;
+        if (!box || !box.classList.contains('shown') || box.classList.contains('done')) return;
+        clearInterval(pageLoadingTimer);
+        pageLoadingTimer = null;
+        pageLoadingTick();
+        box.querySelector('.page-loading-text').textContent = 'Loaded page';
+        box.classList.add('done');
+        pageLoadingLinger = setTimeout(() => {
+            box.classList.add('fade');
+            pageLoadingLinger = setTimeout(() => {
+                pageLoadingLinger = null;
+                box.classList.remove('shown', 'done', 'fade');
+            }, 300);
+        }, PAGE_LOADED_LINGER);
     }
 
     function showError(message) {
@@ -492,6 +754,15 @@
         };
     }
 
+    window.addEventListener('DOMContentLoaded', function() {
+        const f = document.getElementById('body_frame_el');
+        if (f) {
+            f.addEventListener('load', refreshNoConnTitle);
+            f.addEventListener('load', syncMultiBadge);
+        }
+        refreshNoConnTitle();
+    });
+
     window.addEventListener('message', function(event) {
         if (event.data.type === 'deselectMainMenu') {
             const menus = ['region-zone', 'price', 'quota', 'vm-image', 'vm-specs', 'db-specs'];
@@ -506,8 +777,116 @@
 
     window.addEventListener('message', function(event) {
         if (event.data.type === 'updateTopMenu') {
+            // selecting one connection explicitly leaves multi-connection mode
+            sessionStorage.removeItem('multiConnections');
+            sessionStorage.removeItem('multiFocus');
+            document.getElementById('multiConnectionBadge').classList.add('hidden');
             updateTopMenu(event.data.configName, event.data.provider, event.data.region);
         }
+    });
+
+    // ---- Multi-connection mode ----
+    // sessionStorage 'multiConnections': [{ConfigName, ProviderName, RegionName}] set on the Connection page
+    // sessionStorage 'multiFocus': ConfigName of the connection a multi page is temporarily narrowed to
+    function getMultiConnections() {
+        try {
+            const list = JSON.parse(sessionStorage.getItem('multiConnections') || 'null');
+            return Array.isArray(list) && list.length > 1 ? list : null;
+        } catch (e) {
+            return null;    // ignore malformed sessionStorage content
+        }
+    }
+
+    function getMultiFocus() {
+        const list = getMultiConnections(), name = sessionStorage.getItem('multiFocus');
+        return (list && name && list.find(conn => conn.ConfigName === name)) || null;
+    }
+
+    // Top-left connection area:
+    //   multi mode               → "Multi: N connections ✕" in place of the prompt
+    //   focused on a connection  → the badge, then that connection's CSP icon and Region/Zone (smaller)
+    //   otherwise                → the selected connection, or the prompt
+    function renderConnectionArea() {
+        const multi = getMultiConnections(), focus = getMultiFocus();
+        if (multi && !focus) {
+            updateTopMenu('', 'None', '', false);
+        } else if (focus) {
+            updateTopMenu(focus.ConfigName, focus.ProviderName, focus.RegionName, false);
+        } else {
+            const provider = sessionStorage.getItem('selectedProvider');
+            if (provider && provider !== 'None' && provider !== 'null') {
+                updateTopMenu(sessionStorage.getItem('selectedConfigName'), provider, sessionStorage.getItem('selectedRegion'), false);
+            } else {
+                updateTopMenu('', 'None', '', false);
+            }
+        }
+        syncMultiBadge();    // after the items above have their final layout
+    }
+
+    // The Multi badge is shown in multi mode (also when narrowed to one connection), except on Home, the Dashboard
+    // and the Topology. On a page with a header
+    // icon (resource pages, Connection), the badge is left-aligned with that icon.
+    function syncMultiBadge() {
+        const badge = document.getElementById('multiConnectionBadge');
+        const multi = getMultiConnections(), path = bodyFramePath();
+        // Home, Dashboard and Topology (which shows all connections itself): no badge
+        const noBadgePage = !path || /\/adminweb\/(body_frame|dashboard|topology-all|topology\/[^/]+)$/.test(path);
+        // narrowed to one connection: its info is shown next to the badge (see .multi-focus)
+        badge.parentElement.classList.toggle('multi-focus', !!(multi && getMultiFocus() && !noBadgePage));
+        if (!multi || noBadgePage) {
+            badge.classList.add('hidden');
+            return;
+        }
+        document.getElementById('multiConnectionText').textContent = `Multi: ${multi.length} connections`;
+        badge.classList.remove('hidden');
+
+        badge.style.marginLeft = '0px';
+        try {
+            const frame = document.querySelector('iframe[name="body_frame"]');
+            const icon = frame.contentWindow.document.querySelector('.fixed-header .header-container img');
+            if (icon) {
+                const iconLeft = frame.getBoundingClientRect().left + frame.clientLeft + icon.getBoundingClientRect().left;
+                badge.style.marginLeft = Math.max(0, iconLeft - badge.getBoundingClientRect().left) + 'px';
+                return;
+            }
+        } catch (e) {}
+        badge.style.marginLeft = '';    // default spacing (stylesheet)
+    }
+    window.addEventListener('resize', syncMultiBadge);
+
+    function clearMultiConnections() {
+        const path = bodyFramePath();
+        sessionStorage.removeItem('multiConnections');
+        sessionStorage.removeItem('multiFocus');
+        renderConnectionArea();
+        // a multi-connection page has nothing to show any more: open the single page of the
+        // selected connection, or the home page when none is selected
+        const m = path.match(/\/adminweb\/([^/]+)\/multi$/);
+        if (m) {
+            const name = document.getElementById('selectedConfigName').dataset.noconn === '1'
+                ? '' : sessionStorage.getItem('selectedConfigName');
+            const iframe = document.querySelector('iframe[name="body_frame"]');
+            iframe.contentWindow.location.href = name
+                ? `/spider/adminweb/${m[1]}/${encodeURIComponent(name)}`
+                : '/spider/adminweb/body_frame';
+        }
+    }
+
+    window.addEventListener('message', function(event) {
+        if (event.data.type === 'setMultiConnections') {
+            sessionStorage.setItem('multiConnections', JSON.stringify(event.data.connections));
+            sessionStorage.removeItem('multiFocus');
+            renderConnectionArea();
+        } else if (event.data.type === 'focusMultiConnection') {
+            // from a multi-connection page: narrow to one connection (name) or back to all (no name)
+            if (event.data.name) sessionStorage.setItem('multiFocus', event.data.name);
+            else sessionStorage.removeItem('multiFocus');
+            renderConnectionArea();
+        }
+    });
+
+    document.addEventListener('DOMContentLoaded', () => {
+        if (getMultiConnections()) renderConnectionArea();
     });
 
     window.addEventListener('message', function(event) {
@@ -526,9 +905,308 @@
 
     window.addEventListener('message', function(event) {
         if (event.data.type === 'toggleAppFullscreen') {
+            const mini = document.getElementById('miniDashFrame');
+            if (mini && event.source === mini.contentWindow) {
+                // from the floating Dashboard: enlarge that window, not the page behind it, and keep the
+                // page's own full-screen setting (shared sessionStorage key) unchanged
+                const app = document.querySelector('.container').classList.contains('app-fullscreen');
+                try { sessionStorage.setItem('dashboardFullscreen', app ? '1' : '0'); } catch (e) {}
+                toggleMiniMax();
+                return;
+            }
             document.querySelector('.container').classList.toggle('app-fullscreen');
         }
     });
+</script>
+<script>
+    // ==================== Auto Play (multi-connection) ====================
+    // Creates the base resources in every multi-connection, one page after another, the way a user would:
+    // it opens the page from the left menu, opens its Add dialog, waits until the dialog has loaded the
+    // resources of every connection, creates with the dialog's default values, and waits until every
+    // creation has finished before going on. VM needs the VPC/Subnet, SecurityGroup and KeyPair created
+    // before it. Nothing is deleted: the created resources are removed with the Dashboard's destroy.
+    // In the order of the left menu, which is also a dependency order: SecurityGroup needs a VPC; VM needs
+    // a VPC/Subnet, SecurityGroup and KeyPair; MyImage needs a VM; NLB, Cluster and RDBMS need a VPC
+    // (NLB adds the VMs). The steps to run are chosen with the settings button (default: VPC/Subnet ~ VM).
+    const AUTO_PLAY_STEPS = [
+        { menu: 'vpc',           label: 'VPC/Subnet',    post: 'postVPCMulti',           byDefault: true },
+        { menu: 'securitygroup', label: 'SecurityGroup', post: 'postSecurityGroupMulti', byDefault: true },
+        { menu: 'keypair',       label: 'KeyPair',       post: 'postKeyPairMulti',       byDefault: true },
+        { menu: 'vm',            label: 'VM',            post: 'postVMMulti',            byDefault: true, prepare: excludeIncompleteVMRows },
+        { menu: 'disk',          label: 'Disk',          post: 'postDiskMulti',          prepare: excludeNoZoneDiskRows },
+        { menu: 'myimage',       label: 'MyImage',       post: 'postMyImageMulti' },
+        { menu: 'nlb',           label: 'NLB',           post: 'postNLBMulti' },
+        { menu: 'cluster',       label: 'Cluster',       post: 'postClusterMulti' },
+        { menu: 's3',            label: 'S3',            post: 'postBucketMulti' },
+        { menu: 'rdbms',         label: 'RDBMS',         post: 'postRDBMSMulti' }
+    ];
+    const AUTO_PLAY_PAGE_TIMEOUT_MS = 60 * 1000;          // a page to open
+    const AUTO_PLAY_DIALOG_TIMEOUT_MS = 5 * 60 * 1000;    // a dialog to load the resources of every connection
+    // the creations of a step to finish (ex: IBM NLB ~7 min; Alibaba cn-beijing MyImage ~40 min, its driver waits up to 60 min)
+    const AUTO_PLAY_CREATE_TIMEOUT_MS = 70 * 60 * 1000;
+
+    // ---- settings: the steps to run (kept in this browser; default: the steps with byDefault) ----
+    const AUTO_PLAY_SETTINGS_KEY = 'autoPlaySteps';
+    function autoPlaySelectedMenus() {
+        try {
+            const saved = JSON.parse(localStorage.getItem(AUTO_PLAY_SETTINGS_KEY) || 'null');
+            if (Array.isArray(saved)) return saved.filter(menu => AUTO_PLAY_STEPS.some(s => s.menu === menu));
+        } catch (e) {}
+        return AUTO_PLAY_STEPS.filter(s => s.byDefault).map(s => s.menu);
+    }
+    function saveAutoPlaySelection(menus) {
+        try { localStorage.setItem(AUTO_PLAY_SETTINGS_KEY, JSON.stringify(menus)); } catch (e) {}
+    }
+    function renderAutoPlaySettings() {
+        const selected = autoPlaySelectedMenus();
+        const list = document.getElementById('autoPlaySettingsList');
+        list.innerHTML = '';
+        AUTO_PLAY_STEPS.forEach((step, i) => {
+            const label = document.createElement('label');
+            const box = document.createElement('input');
+            box.type = 'checkbox';
+            box.value = step.menu;
+            box.checked = selected.includes(step.menu);
+            box.addEventListener('change', () => {
+                saveAutoPlaySelection(Array.from(list.querySelectorAll('input:checked')).map(b => b.value));
+                updateAutoPlayTitle();
+            });
+            label.append(box, document.createTextNode(` ${i + 1}. ${step.label}`));
+            list.appendChild(label);
+        });
+        updateAutoPlayTitle();
+    }
+    function updateAutoPlayTitle() {
+        const labels = AUTO_PLAY_STEPS.filter(s => autoPlaySelectedMenus().includes(s.menu)).map(s => s.label);
+        document.getElementById('autoPlayBtn').title = labels.length
+            ? `Create ${labels.join(' → ')} in every connection with the default values, page by page`
+            : 'No resource is selected (settings)';
+    }
+    function toggleAutoPlaySettings(event) {
+        event.stopPropagation();
+        const pop = document.getElementById('autoPlaySettings');
+        if (!pop.classList.contains('hidden')) {
+            pop.classList.add('hidden');
+            return;
+        }
+        renderAutoPlaySettings();
+        const rect = document.getElementById('autoPlaySettingsBtn').getBoundingClientRect();
+        pop.style.left = `${Math.max(8, rect.left)}px`;
+        pop.style.top = `${rect.bottom + 6}px`;
+        pop.classList.remove('hidden');
+    }
+    function selectAllAutoPlaySettings() {
+        saveAutoPlaySelection(AUTO_PLAY_STEPS.map(s => s.menu));
+        renderAutoPlaySettings();
+    }
+    function resetAutoPlaySettings() {
+        try { localStorage.removeItem(AUTO_PLAY_SETTINGS_KEY); } catch (e) {}
+        renderAutoPlaySettings();
+    }
+    document.addEventListener('mousedown', event => {
+        const pop = document.getElementById('autoPlaySettings');
+        if (pop && !pop.classList.contains('hidden') && !pop.contains(event.target) &&
+            event.target.id !== 'autoPlaySettingsBtn') {
+            pop.classList.add('hidden');
+        }
+    });
+
+    let autoPlay = null;    // the running Auto Play: { stop: bool }
+
+    function bodyWindow() {
+        return document.querySelector('iframe[name="body_frame"]').contentWindow;
+    }
+
+    const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+    // wait until cond() is true; fails on Stop, on a timeout, or when the page was left (ex: a menu click)
+    async function autoPlayWait(cond, timeoutMs, what, expectedPath) {
+        const until = Date.now() + timeoutMs;
+        for (;;) {
+            if (!autoPlay || autoPlay.stop) throw new Error('stopped');
+            if (expectedPath && bodyFramePath() !== expectedPath) throw new Error('the page was left (Auto Play needs the page it opened)');
+            let ok = false;
+            try { ok = cond(); } catch (e) {}
+            if (ok) return;
+            if (Date.now() > until) throw new Error(`timed out waiting for ${what}`);
+            await sleep(500);
+        }
+    }
+
+    // the Add dialog has loaded the resources of every connection: no row/select still loading
+    function dialogReady(win) {
+        const overlay = win.document.getElementById('overlay');
+        if (!overlay || overlay.style.display === 'none') return false;
+        if (overlay.querySelector('[data-loading]')) return false;
+        return !Array.from(overlay.querySelectorAll('select')).some(select => select.textContent.trim() === 'Loading…');
+    }
+
+    // VM: a connection that lacks a resource (ex: its SecurityGroup failed) would stop the whole VM creation
+    // (the dialog asks to fill it in), so Auto Play leaves it out and creates the VMs of the others.
+    function excludeIncompleteVMRows(win, log) {
+        win.document.querySelectorAll('#create-table tr.create-row').forEach(row => {
+            const include = row.querySelector('.create-include');
+            if (!include.checked || !win.multiInFocus(row.dataset.connection)) return;
+            const missing = [
+                !row.querySelector('.create-subnet').value && 'VPC/Subnet',
+                !row.querySelector('.create-sg').value && 'SecurityGroup',
+                !row.querySelector('.create-keypair').value && 'KeyPair',
+                !row.querySelector('.create-image').value.trim() && 'Image',
+                !row.querySelector('.create-spec').value.trim() && 'Spec'
+            ].filter(Boolean);
+            if (missing.length) {
+                include.checked = false;
+                win.updateCreateRowState(row);
+                log(`${row.dataset.connection}: left out (no ${missing.join(', ')})`);
+            }
+        });
+    }
+
+    // Disk: a connection without a zone would stop the whole Disk creation, so it is left out.
+    function excludeNoZoneDiskRows(win, log) {
+        win.document.querySelectorAll('#create-table tr.create-row').forEach(row => {
+            const include = row.querySelector('.create-include');
+            if (!include.checked || !win.multiInFocus(row.dataset.connection)) return;
+            if (!row.querySelector('.create-zone').value.trim()) {
+                include.checked = false;
+                win.updateCreateRowState(row);
+                log(`${row.dataset.connection}: left out (no zone)`);
+            }
+        });
+    }
+
+    async function runAutoPlayStep(step, log) {
+        const path = `/spider/adminweb/${step.menu}/multi`;
+        // 1. open the page from the left menu (as a click on the menu does)
+        const leftMenu = document.querySelector('iframe[name="left_menu"]').contentWindow;
+        if (!leftMenu.tryMultiConnectionRedirect(step.menu)) throw new Error('not in multi-connection mode');
+        await autoPlayWait(() => {
+            const win = bodyWindow();
+            return bodyFramePath() === path && win.document.readyState === 'complete' &&
+                typeof win.showOverlay === 'function' && typeof win.multiTaskState === 'function';
+        }, AUTO_PLAY_PAGE_TIMEOUT_MS, `the ${step.label} page`);
+        const win = bodyWindow();
+
+        // the dialog's confirmation is answered by Auto Play; an alert means the dialog refused to create
+        const alerts = [];
+        win.confirm = () => true;
+        win.alert = message => { alerts.push(String(message)); };
+
+        // 2. open the Add dialog and wait until it has loaded every connection
+        win.showOverlay();
+        await sleep(300);
+        await autoPlayWait(() => dialogReady(win), AUTO_PLAY_DIALOG_TIMEOUT_MS, `the ${step.label} dialog to load`, path);
+        if (step.prepare) step.prepare(win, log);
+
+        // 3. create, and wait until every creation (status box) has finished
+        const before = (win.multiTaskState().results.create) || { ok: 0, fail: 0, failures: [] };
+        win[step.post]();
+        await sleep(500);
+        // the dialog refused to create (ex: no connection can create it): skip this step, go on with the next
+        if (alerts.length && win.multiTaskState().running === 0) {
+            const now = win.multiTaskState().results.create || { ok: 0, fail: 0 };
+            if (now.ok + now.fail === before.ok + before.fail) {
+                alerts.forEach(a => log(`not created: ${a}`));
+                win.hideOverlay && win.hideOverlay();
+                return { ok: 0, fail: 0, skipped: true };
+            }
+        }
+        await autoPlayWait(() => {
+            const state = win.multiTaskState();
+            const now = state.results.create || { ok: 0, fail: 0 };
+            return state.running === 0 && now.ok + now.fail > before.ok + before.fail;
+        }, AUTO_PLAY_CREATE_TIMEOUT_MS, `the ${step.label} creations`, path);
+
+        const after = win.multiTaskState().results.create;
+        after.failures.slice(before.failures.length).forEach(f => log(f));
+        return { ok: after.ok - before.ok, fail: after.fail - before.fail };
+    }
+
+    async function startAutoPlay() {
+        if (autoPlay) return;
+        const multi = getMultiConnections();
+        if (!multi || multi.length === 0) return;
+        const steps = AUTO_PLAY_STEPS.filter(s => autoPlaySelectedMenus().includes(s.menu));
+        if (steps.length === 0) {
+            alert('No resource is selected. Select the resources to create with the settings button next to Auto Play.');
+            return;
+        }
+        if (!confirm(`Auto Play creates ${steps.map(s => s.label).join(' → ')} in the ${multi.length} connections ` +
+            `with the default values of each Add dialog.\n\nThese are real cloud resources and are charged by the CSPs. ` +
+            `Nothing is deleted: use the Dashboard's destroy to remove them.\n\nDo not use the menus while it runs. Start?`)) {
+            return;
+        }
+        autoPlay = { stop: false };
+        const panel = document.getElementById('autoPlayPanel');
+        const list = document.getElementById('autoPlaySteps');
+        const logEl = document.getElementById('autoPlayLog');
+        list.innerHTML = '';
+        logEl.textContent = '';
+        const rows = steps.map(step => {
+            const li = document.createElement('li');
+            li.textContent = `${step.label}: waiting`;
+            list.appendChild(li);
+            return li;
+        });
+        document.getElementById('autoPlayTitle').textContent = 'Auto Play: running';
+        document.getElementById('autoPlayStop').textContent = 'Stop';
+        panel.classList.remove('hidden');
+        document.getElementById('autoPlayBtn').disabled = true;
+        document.getElementById('autoPlaySettingsBtn').disabled = true;
+        document.getElementById('autoPlaySettings').classList.add('hidden');
+
+        const started = Date.now();
+        let failed = false;
+        for (let i = 0; i < steps.length; i++) {
+            const step = steps[i];
+            const log = text => { logEl.textContent += `[${step.label}] ${text}\n`; logEl.scrollTop = logEl.scrollHeight; };
+            const t0 = Date.now();
+            rows[i].className = 'running';
+            rows[i].textContent = `${step.label}: running… 0s`;
+            // show the elapsed time of the running step (e.g. MyImage takes several minutes)
+            const ticker = setInterval(() => {
+                rows[i].textContent = `${step.label}: running… ${formatElapsed(Date.now() - t0)}`;
+                document.getElementById('autoPlayTitle').textContent = `Auto Play: running (${formatElapsed(Date.now() - started)})`;
+            }, 1000);
+            try {
+                const result = await runAutoPlayStep(step, log);
+                clearInterval(ticker);
+                const secs = formatElapsed(Date.now() - t0);
+                rows[i].className = result.skipped ? 'partial' : result.fail ? 'partial' : 'done';
+                rows[i].textContent = result.skipped
+                    ? `${step.label}: not created (see the log)`
+                    : `${step.label}: ${result.ok} created${result.fail ? `, ${result.fail} failed or skipped` : ''} (${secs})`;
+                await sleep(1500);
+            } catch (e) {
+                clearInterval(ticker);
+                rows[i].className = 'failed';
+                rows[i].textContent = `${step.label}: ${e.message === 'stopped' ? 'stopped' : 'failed'} (${formatElapsed(Date.now() - t0)})`;
+                if (e.message !== 'stopped') log(e.message);
+                failed = true;
+                break;
+            }
+        }
+        document.getElementById('autoPlayTitle').textContent =
+            `Auto Play: ${autoPlay.stop ? 'stopped' : failed ? 'stopped by an error' : 'done'} (${formatElapsed(Date.now() - started)})`;
+        document.getElementById('autoPlayStop').textContent = 'Close';
+        document.getElementById('autoPlayBtn').disabled = false;
+        document.getElementById('autoPlaySettingsBtn').disabled = false;
+        autoPlay = null;
+    }
+
+    document.addEventListener('DOMContentLoaded', updateAutoPlayTitle);
+
+    // "5m 12s" style elapsed time
+    function formatElapsed(ms) {
+        const secs = Math.max(0, Math.round(ms / 1000));
+        return secs < 60 ? `${secs}s` : `${Math.floor(secs / 60)}m ${secs % 60}s`;
+    }
+
+    // Stop: no new step or request is started; the requests already sent finish on the server.
+    function stopOrCloseAutoPlay() {
+        if (autoPlay) autoPlay.stop = true;
+        else document.getElementById('autoPlayPanel').classList.add('hidden');
+    }
 </script>
 </head>
 <body>
@@ -539,11 +1217,11 @@
         <div class="right-content">
             <div class="top-menu">
                 <div class="connection-info">
-                    <div id="selectedConfigName" class="">
-                        <h1 class="selectedConfigName">Please select a connection first.</h1>
-                    </div>
+                    <div id="pageTitleOnly"></div>
+                    <div id="selectedConfigName" class="" data-noconn="1"></div>
                     <div id="selectedProvider"></div>
                     <div id="selectedRegion"></div>
+                    <div id="multiConnectionBadge" class="multi-conn-badge hidden"><span id="multiConnectionText"></span><button type="button" class="multi-conn-clear" onclick="clearMultiConnections()" title="Clear multi-connection selection">&#10005;</button><button type="button" id="autoPlayBtn" class="auto-play-btn" onclick="startAutoPlay()">&#9654; Auto Play</button><button type="button" id="autoPlaySettingsBtn" class="auto-play-btn auto-play-settings-btn" onclick="toggleAutoPlaySettings(event)" title="Resources to create with Auto Play"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path></svg></button></div>
                 </div>
                 <div class="top-menu-right">
                     <div class="dynamic-menu"></div>
@@ -569,11 +1247,14 @@
                 </div>
             </div>
             <div class="body-frame">
-                <iframe src="/spider/adminweb/body_frame" name="body_frame"
+                <iframe src="/spider/adminweb/body_frame" name="body_frame" id="body_frame_el"
                         onload="parent.postMessage({ type: 'iframeLoaded' }, '*')">
                 </iframe>
-                <div class="progress-bar">
-                    <div class="progress-bar-inner"></div>
+                <div class="page-loading" role="status" aria-live="polite">
+                    <span class="page-loading-spin"></span>
+                    <span class="page-loading-icon">✓</span>
+                    <span class="page-loading-text">Loading page…</span>
+                    <span class="page-loading-time">0.0s</span>
                 </div>
                 <div class="error-message"></div>
             </div>
@@ -827,6 +1508,7 @@
                     if (data.apiMode === 'stateless') {
                         // Stateless mode has no pre-registered ConnectionName to "select", so
                         // this managed-mode prompt (and the top-bar area it occupies) doesn't apply.
+                        _statelessMode = true;
                         document.getElementById('selectedConfigName').innerHTML = '';
                     }
                     if (data.authEnabled) {
@@ -860,5 +1542,210 @@
                 });
         });
     </script>
+<!-- Floating (mini) Dashboard: overlaps every page, movable, resizable, closable -->
+<div id="miniDash" class="mini-dash" style="display:none;">
+    <div class="mini-dash-bar" id="miniDashBar">
+        <span class="mini-dash-title">📊 Dashboard</span>
+        <span class="mini-dash-btns">
+            <button onclick="zoomMiniDash(-1)" title="Smaller text">A−</button>
+            <button onclick="zoomMiniDash(1)" title="Larger text">A+</button>
+            <button id="miniDashDockBtn" onclick="toggleMiniDock()" title="Dock to the bottom (keeps the menus visible)">⬓</button>
+            <button id="miniDashMaxBtn" onclick="toggleMiniMax()" title="Maximize">⤢</button>
+            <button onclick="closeMiniDash()" title="Close">✕</button>
+        </span>
+    </div>
+    <div class="mini-dash-body" id="miniDashBody">
+        <iframe id="miniDashFrame" title="Dashboard"></iframe>
+        <div class="mini-dash-shield" id="miniDashShield"></div>
+    </div>
+    <div class="mini-rs n"  data-dir="n"></div><div class="mini-rs s"  data-dir="s"></div>
+    <div class="mini-rs e"  data-dir="e"></div><div class="mini-rs w"  data-dir="w"></div>
+    <div class="mini-rs ne" data-dir="ne"></div><div class="mini-rs nw" data-dir="nw"></div>
+    <div class="mini-rs se" data-dir="se"></div><div class="mini-rs sw" data-dir="sw"></div>
+</div>
+<script>
+    // ---- Floating (mini) Dashboard ----
+    // Always opens at the bottom-right with 1/8 of the window's area (each side × 1/√8); nothing is
+    // remembered between openings. The Dashboard is drawn at a fixed zoom: resizing or maximizing the
+    // window shows more or less of it but never changes the text size — only A− / A+ do.
+    // Drag the title bar to move, drag the bottom-right corner to resize, ⤢ (or the Dashboard's
+    // full-screen button, or double-clicking the title bar) to maximize / restore.
+    const MINI_ZOOM_STEPS = [0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0];
+    const MINI_ZOOM_DEFAULT = 3;       // 0.7
+    let miniBaseIdx = MINI_ZOOM_DEFAULT;
+    let miniRestoreRect = null;        // rect to go back to from a layout mode
+    let miniMode = null;               // null | 'max' (whole window) | 'dock' (bottom strip beside the left menu)
+    function zoomMiniDash(d) {
+        miniBaseIdx = Math.min(MINI_ZOOM_STEPS.length - 1, Math.max(0, miniBaseIdx + d));
+        fitMiniDash();
+    }
+    function miniDashDefaultRect() {
+        const k = 1 / Math.sqrt(8);
+        const w = Math.round(window.innerWidth * k), h = Math.round(window.innerHeight * k);
+        return { left: window.innerWidth - w - 16, top: window.innerHeight - h - 16, width: w, height: h };
+    }
+    function applyMiniDashRect(r) {
+        const el = document.getElementById('miniDash');
+        const w = Math.min(Math.max(r.width, 220), window.innerWidth), h = Math.min(Math.max(r.height, 140), window.innerHeight);
+        el.style.width = w + 'px'; el.style.height = h + 'px';
+        el.style.left = Math.min(Math.max(r.left, 0), window.innerWidth - 80) + 'px';
+        el.style.top  = Math.min(Math.max(r.top, 0), window.innerHeight - 30) + 'px';
+    }
+    function fitMiniDash() {
+        const body = document.getElementById('miniDashBody'), f = document.getElementById('miniDashFrame');
+        const s = MINI_ZOOM_STEPS[miniBaseIdx];
+        f.style.width = (body.clientWidth / s) + 'px';
+        f.style.height = (body.clientHeight / s) + 'px';
+        f.style.transform = `scale(${s})`;
+    }
+    // Rect of a layout mode. 'dock': a strip along the bottom, from the left menu to the right edge,
+    // so the menus stay visible and the page above stays usable.
+    function miniModeRect(mode) {
+        if (mode === 'max') return { left: 8, top: 8, width: window.innerWidth - 16, height: window.innerHeight - 16 };
+        const lm = document.querySelector('.left-menu');
+        const left = (lm ? lm.getBoundingClientRect().right : 0) + 6;
+        const h = Math.max(200, Math.round(window.innerHeight * 0.24));
+        return { left, top: window.innerHeight - h - 6, width: window.innerWidth - left - 6, height: h };
+    }
+    function updateMiniModeButtons() {
+        const mx = document.getElementById('miniDashMaxBtn'), dk = document.getElementById('miniDashDockBtn');
+        mx.textContent = miniMode === 'max' ? '⤡' : '⤢';
+        mx.title = miniMode === 'max' ? 'Restore' : 'Maximize';
+        dk.classList.toggle('on', miniMode === 'dock');
+        dk.title = miniMode === 'dock' ? 'Restore' : 'Dock to the bottom (keeps the menus visible)';
+    }
+    // Same button again → back to the size/place it had before
+    function setMiniMode(mode) {
+        const el = document.getElementById('miniDash');
+        if (miniMode === mode) {
+            if (miniRestoreRect) applyMiniDashRect(miniRestoreRect);
+            miniRestoreRect = null; miniMode = null;
+        } else {
+            if (!miniMode) {
+                const r = el.getBoundingClientRect();
+                miniRestoreRect = { left: r.left, top: r.top, width: r.width, height: r.height };
+            }
+            miniMode = mode;
+            applyMiniDashRect(miniModeRect(mode));
+        }
+        updateMiniModeButtons();
+        fitMiniDash();
+    }
+    function toggleMiniMax() { setMiniMode('max'); }
+    function toggleMiniDock() { setMiniMode('dock'); }
+    // moved or resized by hand: the layout mode ends there
+    function clearMiniMode() {
+        if (!miniMode) return;
+        miniMode = null; miniRestoreRect = null;
+        updateMiniModeButtons();
+    }
+    // The toggle lives on the Dashboard item of the left menu (shown on hover, kept visible while open)
+    function miniToggleState(on) {
+        try { window.frames['left_menu'].document.getElementById('miniDashToggle').classList.toggle('on', on); } catch (e) {}
+    }
+    function toggleMiniDash() {
+        const el = document.getElementById('miniDash');
+        if (el.style.display === 'none') openMiniDash(); else closeMiniDash();
+    }
+    function openMiniDash() {
+        const el = document.getElementById('miniDash');
+        miniBaseIdx = MINI_ZOOM_DEFAULT;
+        miniRestoreRect = null; miniMode = null;
+        updateMiniModeButtons();
+        el.style.display = 'flex';
+        applyMiniDashRect(miniDashDefaultRect());
+        const f = document.getElementById('miniDashFrame');
+        if (!f.getAttribute('src')) f.src = '/spider/adminweb/dashboard';
+        fitMiniDash();
+        miniToggleState(true);
+    }
+    function closeMiniDash() {
+        document.getElementById('miniDash').style.display = 'none';
+        document.getElementById('miniDashFrame').removeAttribute('src');   // stop its auto refresh
+        miniToggleState(false);
+    }
+    // The mini window shows only the tables: hide the Dashboard's own title
+    document.getElementById('miniDashFrame').addEventListener('load', function () {
+        try {
+            const w = this.contentWindow, h1 = w.document.querySelector('.fixed-header > h1');
+            if (h1) h1.style.display = 'none';
+            // its full-screen button would do the same as ⤢ in the title bar: one control is enough
+            const fs = w.document.getElementById('fullscreenBtn');
+            if (fs) fs.style.display = 'none';
+            if (typeof w.syncContentOffset === 'function') w.syncContentOffset();
+        } catch (e) {}
+    });
+    // Move by the title bar. While dragging, a shield covers the iframes so they don't swallow the mouse.
+    (function () {
+        const bar = document.getElementById('miniDashBar'), el = document.getElementById('miniDash');
+        let start = null;
+        const shields = on => {
+            document.getElementById('miniDashShield').style.display = on ? 'block' : 'none';
+            document.querySelectorAll('iframe').forEach(f => { f.style.pointerEvents = on ? 'none' : ''; });
+        };
+        bar.addEventListener('mousedown', ev => {
+            if (ev.target.closest('button')) return;
+            const r = el.getBoundingClientRect();
+            // keep the size taken at the start: moving never changes it
+            start = { x: ev.clientX, y: ev.clientY, left: r.left, top: r.top, width: r.width, height: r.height };
+            shields(true);
+            ev.preventDefault();
+        });
+        window.addEventListener('mousemove', ev => {
+            if (!start) return;
+            applyMiniDashRect({ left: start.left + ev.clientX - start.x, top: start.top + ev.clientY - start.y,
+                                width: start.width, height: start.height });
+        });
+        window.addEventListener('mouseup', ev => {
+            if (!start) return;
+            const moved = Math.abs(ev.clientX - start.x) + Math.abs(ev.clientY - start.y) > 3;
+            start = null; shields(false);
+            if (moved) clearMiniMode();
+        });
+        bar.addEventListener('dblclick', ev => { if (!ev.target.closest('button')) toggleMiniMax(); });
+        // Resize (CSS corner handle): rescale the Dashboard
+        new ResizeObserver(() => { if (el.style.display !== 'none') fitMiniDash(); }).observe(el);
+        // Resize from any edge or corner
+        let rs = null;
+        const MIN_W = 220, MIN_H = 140;
+        el.querySelectorAll('.mini-rs').forEach(h => h.addEventListener('mousedown', ev => {
+            const r = el.getBoundingClientRect();
+            rs = { dir: h.dataset.dir, x: ev.clientX, y: ev.clientY, l: r.left, t: r.top, w: r.width, h: r.height };
+            shields(true);
+            ev.preventDefault(); ev.stopPropagation();
+        }));
+        window.addEventListener('mousemove', ev => {
+            if (!rs) return;
+            const dx = ev.clientX - rs.x, dy = ev.clientY - rs.y;
+            let { l, t, w, h } = { l: rs.l, t: rs.t, w: rs.w, h: rs.h };
+            if (rs.dir.includes('e')) w = Math.max(MIN_W, Math.min(rs.w + dx, window.innerWidth - rs.l));
+            if (rs.dir.includes('s')) h = Math.max(MIN_H, Math.min(rs.h + dy, window.innerHeight - rs.t));
+            if (rs.dir.includes('w')) { const nl = Math.max(0, Math.min(rs.l + dx, rs.l + rs.w - MIN_W)); w = rs.w + rs.l - nl; l = nl; }
+            if (rs.dir.includes('n')) { const nt = Math.max(0, Math.min(rs.t + dy, rs.t + rs.h - MIN_H)); h = rs.h + rs.t - nt; t = nt; }
+            el.style.left = l + 'px'; el.style.top = t + 'px'; el.style.width = w + 'px'; el.style.height = h + 'px';
+        });
+        window.addEventListener('mouseup', () => {
+            if (!rs) return;
+            rs = null; shields(false);
+            clearMiniMode();
+        });
+        window.addEventListener('resize', () => {
+            if (el.style.display === 'none') return;
+            if (miniMode) { applyMiniDashRect(miniModeRect(miniMode)); return; }   // follow the window
+            const r = el.getBoundingClientRect();
+            applyMiniDashRect({ left: r.left, top: r.top, width: r.width, height: r.height });
+        });
+    })();
+</script>
+    <div id="autoPlaySettings" class="auto-play-settings hidden">
+        <div class="auto-play-head"><b>Auto Play: resources to create</b><span class="auto-play-settings-actions"><button type="button" onclick="selectAllAutoPlaySettings()" title="Select every resource">All</button><button type="button" onclick="resetAutoPlaySettings()" title="VPC/Subnet ~ VM">Default</button></span></div>
+        <div id="autoPlaySettingsList"></div>
+        <div class="auto-play-settings-note">Created in this order. A resource uses the ones created before it (ex: VM uses the VPC/Subnet, SecurityGroup and KeyPair).</div>
+    </div>
+    <div id="autoPlayPanel" class="auto-play-panel hidden">
+        <div class="auto-play-head"><b id="autoPlayTitle">Auto Play</b><button type="button" id="autoPlayStop" onclick="stopOrCloseAutoPlay()">Stop</button></div>
+        <ol id="autoPlaySteps"></ol>
+        <pre id="autoPlayLog"></pre>
+    </div>
 </body>
 </html>

@@ -30,15 +30,9 @@ import (
 )
 
 // calllogger
-// 공통로거 만들기 이전까지 사용
+// Used until the common logger is created
 // var once sync.Once
 // var calllogger *logrus.Logger
-
-// func init() {
-// 	once.Do(func() {
-// 		calllogger = call.GetLogger("HISCALL")
-// 	})
-// }
 
 const (
 	defaultClusterType        = "ManagedKubernetes"
@@ -61,7 +55,7 @@ const (
 	clusterStateStopped        = "stopped"
 	clusterStateDeleting       = "deleting"
 	clusterStateDeleted        = "deleted"
-	clusterStateDeletedFailed  = "deleted_failed"
+	clusterStateDeleteFailed   = "delete_failed"
 
 	nodepoolStatusActive   = "active"
 	nodepoolStatusScaling  = "scaling"
@@ -263,6 +257,9 @@ func (ach *AlibabaClusterHandler) ListCluster() ([]*irs.ClusterInfo, error) {
 	//
 	var clusterInfoList []*irs.ClusterInfo
 	for _, cluster := range clusters {
+		if strings.EqualFold(tea.StringValue(cluster.State), clusterStateDeleted) {
+			continue // already deleted
+		}
 		clusterInfo, err := ach.getClusterInfo(regionId, tea.StringValue(cluster.ClusterId))
 		if err != nil {
 			err := fmt.Errorf("Failed to List Cluster: %v", err)
@@ -447,21 +444,34 @@ func (ach *AlibabaClusterHandler) AddNodeGroup(clusterIID irs.IID, nodeGroupReqI
 	//
 	// Check availability of Instance Type
 	//
+	// The node pool is placed on the VSwitches of the VPC, so availability is checked in the
+	// VSwitch zones. DescribeClusterDetail.zone_id is not used: for a managed cluster it does
+	// not necessarily match the zone of the VSwitches the nodes are launched in.
 	instanceType := nodeGroupReqInfo.VMSpecName
-	isAvail, err := ach.isAvailableInstanceType(tea.StringValue(cluster.RegionId), tea.StringValue(cluster.ZoneId), instanceType)
+	vswitchZoneIds := getVSwitchZoneIds(vswitches)
+	cblogger.Debugf("Zones of VSwitches in VPC(%s): %v (cluster zone_id=%s)", tea.StringValue(cluster.VpcId), vswitchZoneIds, tea.StringValue(cluster.ZoneId))
+	if len(vswitchZoneIds) == 0 {
+		err = fmt.Errorf("cannot determine the zones of VSwitches %v in VPC(ID=%s)", vswitchIds, tea.StringValue(cluster.VpcId))
+		err = fmt.Errorf("Failed to Add NodeGroup: %v", err)
+		cblogger.Error(err)
+		LoggingError(hiscallInfo, err)
+		return emptyNodeGroupInfo, err
+	}
+	instanceTypeZoneIds, err := ach.getAvailableZonesForInstanceType(regionId, vswitchZoneIds, instanceType)
 	if err != nil {
 		err = fmt.Errorf("Failed to Add NodeGroup: %v", err)
 		cblogger.Error(err)
 		LoggingError(hiscallInfo, err)
 		return emptyNodeGroupInfo, err
 	}
-	if isAvail == false {
-		err = fmt.Errorf("InstanceType(%s) is not availale", instanceType)
+	if len(instanceTypeZoneIds) == 0 {
+		err = fmt.Errorf("InstanceType(%s) is not available in the VSwitch zone(s) %v of region(%s)", instanceType, vswitchZoneIds, regionId)
 		err = fmt.Errorf("Failed to Add NodeGroup: %v", err)
 		cblogger.Error(err)
 		LoggingError(hiscallInfo, err)
 		return emptyNodeGroupInfo, err
 	}
+	diskCheckZoneId := instanceTypeZoneIds[0]
 
 	//
 	// Validate RootDiskType availability
@@ -484,7 +494,7 @@ func (ach *AlibabaClusterHandler) AddNodeGroup(clusterIID irs.IID, nodeGroupReqI
 		availableDiskTypes, err := GetAvailableSystemDiskTypesForCluster(
 			ecsClient,
 			tea.StringValue(cluster.RegionId),
-			tea.StringValue(cluster.ZoneId),
+			diskCheckZoneId,
 			instanceType,
 		)
 		if err != nil {
@@ -505,7 +515,7 @@ func (ach *AlibabaClusterHandler) AddNodeGroup(clusterIID irs.IID, nodeGroupReqI
 					"RootDiskType '%s' is not supported for ACK node pools in zone '%s' with instance type '%s'.\n"+
 						"Note: Only the following disk types are available in this zone: %v",
 					nodeGroupReqInfo.RootDiskType,
-					tea.StringValue(cluster.ZoneId),
+					diskCheckZoneId,
 					instanceType,
 					availableDiskTypes,
 				)
@@ -803,6 +813,9 @@ func (ach *AlibabaClusterHandler) getClusterInfoListWithoutNodeGroupList(regionI
 
 	var clusterInfoList []*irs.ClusterInfo
 	for _, cluster := range clusters {
+		if strings.EqualFold(tea.StringValue(cluster.State), clusterStateDeleted) {
+			continue // already deleted
+		}
 		clusterInfo, err := ach.getClusterInfoWithoutNodeGroupList(regionId, tea.StringValue(cluster.ClusterId))
 		if err != nil {
 			err = fmt.Errorf("failed to get ClusterInfoList: %v", err)
@@ -823,6 +836,11 @@ func (ach *AlibabaClusterHandler) getClusterInfoWithoutNodeGroupList(regionId, c
 	if err != nil {
 		err = fmt.Errorf("failed to get ClusterInfo: %v", err)
 		return nil, err
+	}
+	// ACK keeps a deleted cluster for a while with the state "deleted".
+	// Report it as not found, so that DeleteCluster's wait ends.
+	if strings.EqualFold(tea.StringValue(cluster.State), clusterStateDeleted) {
+		return nil, fmt.Errorf("cluster %s not found (state: %s)", clusterId, clusterStateDeleted)
 	}
 
 	clusterStatus := irs.ClusterInactive
@@ -854,6 +872,33 @@ func (ach *AlibabaClusterHandler) getClusterInfoWithoutNodeGroupList(regionId, c
 		if jsonMasterUrl["api_server_endpoint"] != nil {
 			endpoint = jsonMasterUrl["api_server_endpoint"].(string)
 		}
+	}
+
+	// While the cluster is being deleted, its kubeconfig, security group and node pools
+	// disappear one by one. Looking them up would only cost API calls on every delete poll
+	// (the security group lookup alone retries for up to 100s), and a lookup error would end
+	// the delete wait too early ("not found") or fail it. Return what the cluster record
+	// itself holds.
+	if clusterStatus == irs.ClusterDeleting {
+		clusterInfo := &irs.ClusterInfo{
+			IId: irs.IID{
+				NameId:   tea.StringValue(cluster.Name),
+				SystemId: tea.StringValue(cluster.ClusterId),
+			},
+			Version: tea.StringValue(cluster.CurrentVersion),
+			Network: irs.NetworkInfo{
+				VpcIID:            irs.IID{SystemId: tea.StringValue(cluster.VpcId)},
+				SubnetIIDs:        []irs.IID{{SystemId: tea.StringValue(cluster.VswitchId)}},
+				SecurityGroupIIDs: []irs.IID{{SystemId: tea.StringValue(cluster.SecurityGroupId)}},
+			},
+			Status:      clusterStatus,
+			CreatedTime: createdTime,
+			AccessInfo: irs.AccessInfo{
+				Endpoint: endpoint,
+			},
+		}
+		clusterInfo.KeyValueList = irs.StructToKeyValueList(cluster)
+		return clusterInfo, nil
 	}
 
 	kubeconfig := "Kubeconfig is not ready yet!"
@@ -931,36 +976,9 @@ func (ach *AlibabaClusterHandler) getClusterInfoWithoutNodeGroupList(regionId, c
 	}
 
 	//
-	// 2025-03-13 StructToKeyValueList 사용으로 변경
 	clusterInfo.KeyValueList = irs.StructToKeyValueList(cluster)
 	// Fill clusterInfo.KeyValueList
 	//
-
-	// jsonCluster, err := json.Marshal(cluster)
-	// if err != nil {
-	// 	err = fmt.Errorf("failed to marshal cluster: %v", err)
-	// 	err = fmt.Errorf("failed to get ClusterInfo: %v", err)
-	// 	return nil, err
-	// }
-
-	// var mapCluster map[string]interface{}
-	// err = json.Unmarshal(jsonCluster, &mapCluster)
-	// if err != nil {
-	// 	err = fmt.Errorf("failed to unmarshal cluster: %v", err)
-	// 	err = fmt.Errorf("failed to get ClusterInfo: %v", err)
-	// 	return nil, err
-	// }
-
-	// flat, err := flatten.Flatten(mapCluster, "", flatten.DotStyle)
-	// if err != nil {
-	// 	err = fmt.Errorf("failed to flatten cluster: %v", err)
-	// 	err = fmt.Errorf("failed to get ClusterInfo: %v", err)
-	// 	return nil, err
-	// }
-	// delete(flat, "meta_data")
-	// for k, v := range flat {
-	// 	clusterInfo.KeyValueList = append(clusterInfo.KeyValueList, irs.KeyValue{Key: k, Value: fmt.Sprintf("%v", v)})
-	// }
 
 	clusterInfo.KeyValueList = irs.StructToKeyValueList(cluster)
 
@@ -975,6 +993,11 @@ func (ach *AlibabaClusterHandler) getClusterInfo(regionId, clusterId string) (*i
 	if err != nil {
 		err = fmt.Errorf("failed to get ClusterInfo: %v", err)
 		return nil, err
+	}
+
+	// While the cluster is being deleted, its node pools are being deleted too.
+	if clusterInfo.Status == irs.ClusterDeleting {
+		return clusterInfo, nil
 	}
 
 	//
@@ -1087,36 +1110,9 @@ func (ach *AlibabaClusterHandler) getNodeGroupInfo(clusterId, nodeGroupId string
 	}
 
 	//
-	// 2025-03-13 StructToKeyValueList 사용으로 변경
 	nodeGroupInfo.KeyValueList = irs.StructToKeyValueList(nodepool)
 	// Fill nodeGroupInfo.KeyValueList
 	//
-
-	// jsonNodepool, err := json.Marshal(nodepool)
-	// if err != nil {
-	// 	err = fmt.Errorf("failed to marshal nodepool: %v", err)
-	// 	err = fmt.Errorf("failed to get NodeGroupInfo: %v", err)
-	// 	return nil, err
-	// }
-
-	// var mapNodepool map[string]interface{}
-	// err = json.Unmarshal(jsonNodepool, &mapNodepool)
-	// if err != nil {
-	// 	err = fmt.Errorf("failed to unmarshal nodepool: %v", err)
-	// 	err = fmt.Errorf("failed to get NodeGroupInfo: %v", err)
-	// 	return nil, err
-	// }
-
-	// flat, err := flatten.Flatten(mapNodepool, "", flatten.DotStyle)
-	// if err != nil {
-	// 	err = fmt.Errorf("failed to flatten nodepool: %v", err)
-	// 	err = fmt.Errorf("failed to get NodeGroupInfo: %v", err)
-	// 	return nil, err
-	// }
-	// delete(flat, "meta_data")
-	// for k, v := range flat {
-	// 	nodeGroupInfo.KeyValueList = append(nodeGroupInfo.KeyValueList, irs.KeyValue{Key: k, Value: fmt.Sprintf("%v", v)})
-	// }
 
 	nodeGroupInfo.KeyValueList = irs.StructToKeyValueList(nodepool)
 
@@ -1168,12 +1164,10 @@ func aliTagNatGateway(vpcClient *vpc2016.Client, regionId, natGatewayId, tagKey,
 		ResourceType: tea.String("NATGATEWAY"),
 		Tag:          tags,
 	}
-	//cblogger.Debug(tagResourcesRequest)
 	_, err := vpcClient.TagResources(tagResourcesRequest)
 	if err != nil {
 		return err
 	}
-	//cblogger.Debug(tagResourcesResponse.Body)
 
 	return nil
 }
@@ -1184,12 +1178,10 @@ func aliDeleteNatGateway(vpcClient *vpc2016.Client, regionId, natGatewayId strin
 		Force:        tea.Bool(true), // When deleting the NAT Gateway, the Snat Entry will be deleted
 		NatGatewayId: tea.String(natGatewayId),
 	}
-	//cblogger.Debug(deleteNatGatewayRequest)
 	_, err := vpcClient.DeleteNatGateway(deleteNatGatewayRequest)
 	if err != nil {
 		return err
 	}
-	//cblogger.Debug(deleteNatGatewayResponse)
 
 	return nil
 }
@@ -1230,7 +1222,6 @@ func aliDescribeClusterDetail(csClient *cs2015.Client, clusterId string) (*cs201
 	if err != nil {
 		return nil, err
 	}
-	//cblogger.Debug(describeClusterDetailResponse.Body)
 
 	return describeClusterDetailResponse.Body, nil
 }
@@ -1279,12 +1270,10 @@ func aliDescribeVSwitches(vpcClient *vpc2016.Client, regionId, vpcId string) ([]
 			PageNumber: tea.Int32(pageNumber),
 			PageSize:   tea.Int32(50),
 		}
-		//cblogger.Debug(describeVSwitchesRequest)
 		describeVSwitchesResponse, err := vpcClient.DescribeVSwitches(describeVSwitchesRequest)
 		if err != nil {
 			return make([]*vpc2016.DescribeVSwitchesResponseBodyVSwitchesVSwitch, 0), err
 		}
-		//cblogger.Debug(describeVSwitchesResponse.Body.VSwitches.VSwitch)
 
 		allVSwitches = append(allVSwitches, describeVSwitchesResponse.Body.VSwitches.VSwitch...)
 
@@ -1445,7 +1434,7 @@ func aliCreateCluster(csClient *cs2015.Client, name, regionId, clusterType, clus
 		},
 	}
 
-	// tagList가 nil이 아니고 요소가 있으면 tags에 추가
+	// add to tags when tagList is non-nil and has elements
 	if tagList != nil && len(*tagList) > 0 {
 		for _, tag := range *tagList {
 			newTag := &cs2015.Tag{
@@ -1479,12 +1468,10 @@ func aliCreateCluster(csClient *cs2015.Client, name, regionId, clusterType, clus
 	if len(nodepools) > 0 {
 		createClusterRequest.Nodepools = nodepools
 	}
-	//cblogger.Debug(createClusterRequest)
 	createClusterResponse, err := csClient.CreateCluster(createClusterRequest)
 	if err != nil {
 		return nil, err
 	}
-	//cblogger.Debug(createClusterResponse.Body)
 
 	return createClusterResponse.Body.ClusterId, nil
 }
@@ -1494,12 +1481,10 @@ func aliDescribeVpcAttribute(vpcClient *vpc2016.Client, regionId, vpcId string) 
 		RegionId: tea.String(regionId),
 		VpcId:    tea.String(vpcId),
 	}
-	//cblogger.Debug(describeVpcAttributeRequest)
 	describeVpcAttributeResponse, err := vpcClient.DescribeVpcAttribute(describeVpcAttributeRequest)
 	if err != nil {
 		return nil, err
 	}
-	//cblogger.Debug(describeVpcAttributeResponse.Body)
 
 	return describeVpcAttributeResponse.Body, nil
 }
@@ -1509,12 +1494,10 @@ func aliDescribeVSwitchAttributes(vpcClient *vpc2016.Client, regionId, vswitchId
 		RegionId:  tea.String(regionId),
 		VSwitchId: tea.String(vswitchId),
 	}
-	//cblogger.Debug(describeVSwitchAttributesRequest)
 	describeVSwitchAttributesResponse, err := vpcClient.DescribeVSwitchAttributes(describeVSwitchAttributesRequest)
 	if err != nil {
 		return nil, err
 	}
-	//cblogger.Debug(describeVSwitchAttributesResponse.Body)
 
 	return describeVSwitchAttributesResponse.Body, nil
 }
@@ -1524,12 +1507,10 @@ func aliDescribeSecurityGroupAttribute(ecsClient *ecs2014.Client, regionId, secu
 		RegionId:        tea.String(regionId),
 		SecurityGroupId: tea.String(securityGroupId),
 	}
-	//cblogger.Debug(describeSecurityGroupAttributeRequest)
 	describeSecurityGroupAttributeResponse, err := ecsClient.DescribeSecurityGroupAttribute(describeSecurityGroupAttributeRequest)
 	if err != nil {
 		return nil, err
 	}
-	//cblogger.Debug(describeSecurityGroupAttributeResponse.Body)
 
 	return describeSecurityGroupAttributeResponse.Body, nil
 }
@@ -1538,12 +1519,10 @@ func aliDeleteCluster(csClient *cs2015.Client, clusterId string, retainResources
 	deleteClusterRequest := &cs2015.DeleteClusterRequest{
 		RetainResources: tea.StringSlice(retainResources),
 	}
-	//cblogger.Debug(deleteClusterRequest)
 	deleteClusterResponse, err := csClient.DeleteCluster(tea.String(clusterId), deleteClusterRequest)
 	if err != nil {
 		return nil, err
 	}
-	//cblogger.Debug(deleteClusterResponse.Body)
 
 	return deleteClusterResponse.Body, nil
 }
@@ -1554,12 +1533,10 @@ func aliDescribeKubernetesVersionMetadata(csClient *cs2015.Client, regionId, clu
 		ClusterType:       tea.String(clusterType),
 		KubernetesVersion: tea.String(k8sVersion),
 	}
-	//cblogger.Debug(describeKubernetesVersionMetadataRequest)
 	describeKubernetesVersionMetadataResponse, err := csClient.DescribeKubernetesVersionMetadata(describeKubernetesVersionMetadataRequest)
 	if err != nil {
 		return nil, err
 	}
-	//cblogger.Debug(describeKubernetesVersionMetadataResponse.Body)
 
 	return describeKubernetesVersionMetadataResponse.Body, nil
 }
@@ -1641,12 +1618,10 @@ func aliCreateClusterNodePool(csClient *cs2015.Client, clusterId, name string, a
 		createClusterNodePoolRequest.ScalingGroup.DesiredSize = tea.Int64(desiredSize)
 	}
 
-	//cblogger.Debug(createClusterNodePoolRequest)
 	createClusterNodePoolResponse, err := csClient.CreateClusterNodePool(tea.String(clusterId), createClusterNodePoolRequest)
 	if err != nil {
 		return nil, err
 	}
-	//cblogger.Debug(createClusterNodePoolResponse.Body)
 
 	return createClusterNodePoolResponse.Body.NodepoolId, nil
 }
@@ -1655,12 +1630,10 @@ func aliDeleteClusterNodepool(csClient *cs2015.Client, clusterId, nodepoolId str
 	deleteClusterNodepoolRequest := &cs2015.DeleteClusterNodepoolRequest{
 		Force: tea.Bool(force),
 	}
-	//cblogger.Debug(deleteClusterNodepoolRequest)
 	deleteClusterNodepoolResponse, err := csClient.DeleteClusterNodepool(tea.String(clusterId), tea.String(nodepoolId), deleteClusterNodepoolRequest)
 	if err != nil {
 		return nil, err
 	}
-	//cblogger.Debug(deleteClusterNodepoolResponse.Body)
 
 	return deleteClusterNodepoolResponse.Body, nil
 }
@@ -1720,7 +1693,6 @@ func aliDescribeClusterNodePools(csClient *cs2015.Client, clusterId string) ([]*
 	if err != nil {
 		return make([]*cs2015.DescribeClusterNodePoolsResponseBodyNodepools, 0), err
 	}
-	//cblogger.Debug(describeClusterNodePoolsResponse.Body)
 
 	return describeClusterNodePoolsResponse.Body.Nodepools, nil
 }
@@ -1730,7 +1702,6 @@ func aliDescribeClusterNodePoolDetail(csClient *cs2015.Client, clusterId, nodepo
 	if err != nil {
 		return nil, err
 	}
-	//cblogger.Debug(describeClusterNodePoolDetailResponse.Body)
 
 	return describeClusterNodePoolDetailResponse.Body, nil
 }
@@ -1745,12 +1716,10 @@ func aliDescribeClusterNodes(csClient *cs2015.Client, clusterId, nodepoolId stri
 			PageNumber: tea.String(strconv.Itoa(pageNumber)),
 			PageSize:   tea.String("100"),
 		}
-		//cblogger.Debug(describeClusterNodesRequest)
 		describeClusterNodesResponse, err := csClient.DescribeClusterNodes(tea.String(clusterId), describeClusterNodesRequest)
 		if err != nil {
 			return nil, err
 		}
-		//cblogger.Debug(describeClusterNodesResponse.Body)
 
 		allNodes = append(allNodes, describeClusterNodesResponse.Body.Nodes...)
 
@@ -1774,7 +1743,6 @@ func aliModifyClusterNodePoolAutoScalingEnable(csClient *cs2015.Client, clusterI
 	if err != nil {
 		return nil, err
 	}
-	//cblogger.Debug(modifyClusterNodePoolResponse.Body)
 
 	return modifyClusterNodePoolResponse.Body, nil
 }
@@ -1794,14 +1762,11 @@ func aliModifyClusterNodePoolScalingSize(csClient *cs2015.Client, clusterId, nod
 			DesiredSize: tea.Int64(desiredSize),
 		}
 	}
-	//cblogger.Debug(modifyClusterNodePoolRequest)
 
 	modifyClusterNodePoolResponse, err := csClient.ModifyClusterNodePool(tea.String(clusterId), tea.String(nodepoolId), modifyClusterNodePoolRequest)
-	//cblogger.Debug("aliModifyClusterNodePoolScalingSize")
 	if err != nil {
 		return nil, err
 	}
-	//cblogger.Debug(modifyClusterNodePoolResponse.Body)
 
 	return modifyClusterNodePoolResponse.Body, nil
 }
@@ -1810,12 +1775,10 @@ func aliUpgradeCluster(csClient *cs2015.Client, clusterId, nextVersion string) (
 	upgradeClusterRequest := &cs2015.UpgradeClusterRequest{
 		NextVersion: tea.String(nextVersion),
 	}
-	//cblogger.Debug(upgradeClusterRequest)
 	upgradeClusterResponse, err := csClient.UpgradeCluster(tea.String(clusterId), upgradeClusterRequest)
 	if err != nil {
 		return nil, err
 	}
-	//cblogger.Debug(upgradeClusterResponse.Body)
 
 	return upgradeClusterResponse.Body, nil
 }
@@ -1825,12 +1788,10 @@ func aliDescribeSnatTableEntriesWithNatGateway(vpcClient *vpc2016.Client, region
 		RegionId:     tea.String(regionId),
 		NatGatewayId: tea.String(natGatewayId),
 	}
-	//cblogger.Debug(describeSnatTableEntriesRequest)
 	describeSnatTableEntriesResponse, err := vpcClient.DescribeSnatTableEntries(describeSnatTableEntriesRequest)
 	if err != nil {
 		return nil, err
 	}
-	//cblogger.Debug(describeSnatTableEntriesResponse.Body)
 
 	return describeSnatTableEntriesResponse.Body.SnatTableEntries.SnatTableEntry, err
 }
@@ -1841,38 +1802,12 @@ func aliDeleteSnatEntry(vpcClient *vpc2016.Client, regionId, snatTableId, snatEn
 		SnatTableId: tea.String(snatTableId),
 		SnatEntryId: tea.String(snatEntryId),
 	}
-	//cblogger.Debug(deleteSnatEntryRequest)
 	_, err := vpcClient.DeleteSnatEntry(deleteSnatEntryRequest)
 	if err != nil {
 		return err
 	}
-	//cblogger.Debug(deleteSnatEntryResponse.Body)
 
 	return nil
-}
-
-func waitUntilSnatTableEntriesWithNatGatewayIsEmpty(vpcClient *vpc2016.Client, regionId, natGatewayId string) error {
-	apiCallCount := 0
-	maxAPICallCount := 20
-
-	var waitingErr error
-	for {
-		snatEntries, err := aliDescribeSnatTableEntriesWithNatGateway(vpcClient, regionId, natGatewayId)
-		if err != nil {
-			maxAPICallCount = maxAPICallCount / 2
-		}
-		if len(snatEntries) == 0 {
-			break
-		}
-		apiCallCount++
-		if apiCallCount >= maxAPICallCount {
-			waitingErr = fmt.Errorf("failed to get SNAT table entries: The maximum number of verification requests has been exceeded while waiting for availability of that resource")
-			break
-		}
-		time.Sleep(5 * time.Second)
-	}
-
-	return waitingErr
 }
 
 func aliReleaseEipAddress(vpcClient *vpc2016.Client, regionId, eipId string) error {
@@ -1880,12 +1815,10 @@ func aliReleaseEipAddress(vpcClient *vpc2016.Client, regionId, eipId string) err
 		RegionId:     tea.String(regionId),
 		AllocationId: tea.String(eipId),
 	}
-	//cblogger.Debug(releaseEipAddressRequest)
 	_, err := vpcClient.ReleaseEipAddress(releaseEipAddressRequest)
 	if err != nil {
 		return err
 	}
-	//cblogger.Debug(releaseEipAddressResponse.Body)
 
 	return nil
 }
@@ -1897,12 +1830,10 @@ func aliUnassociateEipAddressFromNatGateway(vpcClient *vpc2016.Client, regionId,
 		InstanceId:   tea.String(natGatewayId),
 		InstanceType: tea.String("Nat"),
 	}
-	//cblogger.Debug(unassociateEipAddressRequest)
 	_, err := vpcClient.UnassociateEipAddress(unassociateEipAddressRequest)
 	if err != nil {
 		return err
 	}
-	//cblogger.Debug(unassociateEipAddressResponse.Body)
 
 	return nil
 }
@@ -1913,45 +1844,12 @@ func aliDescribeEipAddressesWithNatGateway(vpcClient *vpc2016.Client, regionId, 
 		AssociatedInstanceType: tea.String("Nat"),
 		AssociatedInstanceId:   tea.String(natGatewayId),
 	}
-	//cblogger.Debug(describeEipAddressesRequest)
 	describeEipAddressesResponse, err := vpcClient.DescribeEipAddresses(describeEipAddressesRequest)
 	if err != nil {
 		return nil, err
 	}
-	//cblogger.Debug(describeEipAddressesResponse.Body)
 
 	return describeEipAddressesResponse.Body.EipAddresses.EipAddress, err
-}
-
-func waitUntilEipAddressesWithNatGatewayIsStatus(vpcClient *vpc2016.Client, regionId, natGatewayId, status string) error {
-	apiCallCount := 0
-	maxAPICallCount := 20
-
-	var waitingErr error
-	for {
-		eipAddrs, err := aliDescribeEipAddressesWithNatGateway(vpcClient, regionId, natGatewayId)
-		if err != nil {
-			maxAPICallCount = maxAPICallCount / 2
-		}
-		equalAll := true
-		for _, eip := range eipAddrs {
-			if !strings.EqualFold(tea.StringValue(eip.Status), status) {
-				equalAll = false
-				break
-			}
-		}
-		if equalAll == true {
-			break
-		}
-		apiCallCount++
-		if apiCallCount >= maxAPICallCount {
-			waitingErr = fmt.Errorf("failed to get eip addresses: The maximum number of verification requests has been exceeded while waiting for availability of that resource")
-			break
-		}
-		time.Sleep(5 * time.Second)
-	}
-
-	return waitingErr
 }
 
 func cleanCluster(csClient *cs2015.Client, clusterId string) error {
@@ -2019,74 +1917,92 @@ func existInstanceInVpc(ecsClient *ecs2014.Client, regionId, vpcId string) (bool
 
 // waitUntilNatGatewaysAreDeleted waits until none of the given NAT Gateways is left in the VPC.
 func waitUntilNatGatewaysAreDeleted(vpcClient *vpc2016.Client, regionId, vpcId string, natGatewayIds []string) error {
-	for i := 0; i < 60; i++ {
+	return waitUntil(fmt.Sprintf("NAT Gateways(IDs=%v) are deleted", natGatewayIds), natDeleteWaitTimeout, natDeleteWaitInterval, func() (bool, error) {
 		ngws, err := aliDescribeInternetNatGatewaysInVpc(vpcClient, regionId, vpcId)
 		if err != nil {
-			return err
+			return false, err
 		}
-		remaining := 0
 		for _, ngw := range ngws {
 			for _, id := range natGatewayIds {
 				if tea.StringValue(ngw.NatGatewayId) == id {
-					remaining++
+					return false, nil
 				}
 			}
 		}
-		if remaining == 0 {
-			return nil
-		}
-		time.Sleep(5 * time.Second)
-	}
-	return fmt.Errorf("NAT Gateways(IDs=%v) are not deleted in 5 minutes", natGatewayIds)
+		return true, nil
+	})
 }
 
+// cleanNatGatewayWithEip removes the SNAT entries, unassociates and releases the EIPs of the NAT Gateway,
+// and deletes the NAT Gateway. It returns the first error, so that DeleteVPC stops instead of failing later
+// on a dependency or leaking the NAT Gateway or its EIPs. The caller waits until the NAT Gateway is gone.
 func cleanNatGatewayWithEip(vpcClient *vpc2016.Client, regionId, natGatewayId string) error {
 	snatEntries, err := aliDescribeSnatTableEntriesWithNatGateway(vpcClient, regionId, natGatewayId)
 	if err != nil {
-		err = fmt.Errorf("failed to get SNAT entries with NAT Gateway(ID=%s): %v", natGatewayId, err)
-		cblogger.Error(err)
-	} else {
-		for _, snat := range snatEntries {
-			aliDeleteSnatEntry(vpcClient, regionId, tea.StringValue(snat.SnatTableId), tea.StringValue(snat.SnatEntryId))
+		return fmt.Errorf("failed to get SNAT entries with NAT Gateway(ID=%s): %w", natGatewayId, err)
+	}
+	for _, snat := range snatEntries {
+		err = aliDeleteSnatEntry(vpcClient, regionId, tea.StringValue(snat.SnatTableId), tea.StringValue(snat.SnatEntryId))
+		if err != nil {
+			return fmt.Errorf("failed to delete SNAT entry(ID=%s) of NAT Gateway(ID=%s): %w", tea.StringValue(snat.SnatEntryId), natGatewayId, err)
 		}
-
-		waitUntilSnatTableEntriesWithNatGatewayIsEmpty(vpcClient, regionId, natGatewayId)
+	}
+	if len(snatEntries) > 0 {
+		err = waitUntil("SNAT entries of NAT Gateway "+natGatewayId+" are deleted", natDeleteWaitTimeout, natDeleteWaitInterval, func() (bool, error) {
+			entries, err := aliDescribeSnatTableEntriesWithNatGateway(vpcClient, regionId, natGatewayId)
+			if err != nil {
+				return false, err
+			}
+			return len(entries) == 0, nil
+		})
+		if err != nil {
+			return err
+		}
 	}
 
 	eipAddrs, err := aliDescribeEipAddressesWithNatGateway(vpcClient, regionId, natGatewayId)
 	if err != nil {
-		err = fmt.Errorf("failed to get eip addresses with NAT Gateway(ID=%s): %v", natGatewayId, err)
-		cblogger.Error(err)
+		return fmt.Errorf("failed to get eip addresses with NAT Gateway(ID=%s): %w", natGatewayId, err)
 	}
 
 	for _, eipAddr := range eipAddrs {
-		err = aliUnassociateEipAddressFromNatGateway(vpcClient, regionId, tea.StringValue(eipAddr.AllocationId), natGatewayId)
+		allocationId := tea.StringValue(eipAddr.AllocationId)
+		err = aliUnassociateEipAddressFromNatGateway(vpcClient, regionId, allocationId, natGatewayId)
 		if err != nil {
-			err = fmt.Errorf("failed to unassociate eip address(ID=%s, IP=%s), it should be manually unassociated: %v", tea.StringValue(eipAddr.AllocationId), tea.StringValue(eipAddr.IpAddress), err)
-			cblogger.Error(err)
-		} else {
-			cblogger.Infof("EIP Address(ID=%s) from NAT Gateway(ID=%s) is Unassociating.", tea.StringValue(eipAddr.AllocationId), natGatewayId)
+			return fmt.Errorf("failed to unassociate eip address(ID=%s, IP=%s) from NAT Gateway(ID=%s): %w", allocationId, tea.StringValue(eipAddr.IpAddress), natGatewayId, err)
 		}
+		cblogger.Infof("EIP Address(ID=%s) from NAT Gateway(ID=%s) is Unassociating.", allocationId, natGatewayId)
 	}
 
-	err = waitUntilEipAddressesWithNatGatewayIsStatus(vpcClient, regionId, natGatewayId, eipStatusAvailable)
+	for _, eipAddr := range eipAddrs {
+		allocationId := tea.StringValue(eipAddr.AllocationId)
+		err = waitUntil("EIP "+allocationId+" is "+eipStatusAvailable, natDeleteWaitTimeout, natDeleteWaitInterval, func() (bool, error) {
+			resp, err := vpcClient.DescribeEipAddresses(&vpc2016.DescribeEipAddressesRequest{
+				RegionId:     tea.String(regionId),
+				AllocationId: tea.String(allocationId),
+			})
+			if err != nil {
+				return false, err
+			}
+			if resp.Body == nil || resp.Body.EipAddresses == nil || len(resp.Body.EipAddresses.EipAddress) == 0 {
+				return false, stopWaiting(fmt.Errorf("eip address(ID=%s) is not found", allocationId))
+			}
+			return strings.EqualFold(tea.StringValue(resp.Body.EipAddresses.EipAddress[0].Status), eipStatusAvailable), nil
+		})
+		if err != nil {
+			return err
+		}
+		err = aliReleaseEipAddress(vpcClient, regionId, allocationId)
+		if err != nil {
+			return fmt.Errorf("failed to release eip address(ID=%s, IP=%s) of NAT Gateway(ID=%s): %w", allocationId, tea.StringValue(eipAddr.IpAddress), natGatewayId, err)
+		}
+		cblogger.Infof("EIP Address(ID=%s) associated with Internet NAT Gateway(ID=%s) will be released.", allocationId, natGatewayId)
+	}
+
+	err = aliDeleteNatGateway(vpcClient, regionId, natGatewayId)
 	if err != nil {
-		err = fmt.Errorf("failed to wait until eip addresses with NAT Gateway(ID=%s) is %s: %v", natGatewayId, eipStatusAvailable, err)
-		cblogger.Error(err)
+		return fmt.Errorf("failed to delete NAT Gateway(ID=%s): %w", natGatewayId, err)
 	}
-
-	for _, eipAddr := range eipAddrs {
-		_ = waitUntilEipAllocationIsStatus(vpcClient, regionId, tea.StringValue(eipAddr.AllocationId), eipStatusAvailable)
-		err = aliReleaseEipAddress(vpcClient, regionId, tea.StringValue(eipAddr.AllocationId))
-		if err != nil {
-			err = fmt.Errorf("failed to release eip address(ID=%s, IP=%s), it should be manually unassociated: %v", tea.StringValue(eipAddr.AllocationId), tea.StringValue(eipAddr.IpAddress), err)
-			cblogger.Error(err)
-		} else {
-			cblogger.Infof("EIP Address(ID=%s) associated with Internet NAT Gateway(ID=%s) will be released.", tea.StringValue(eipAddr.AllocationId), natGatewayId)
-		}
-	}
-
-	aliDeleteNatGateway(vpcClient, regionId, natGatewayId)
 
 	return nil
 }
@@ -2200,45 +2116,69 @@ func (ach *AlibabaClusterHandler) getAvailableCidrList() ([]string, error) {
 	return cidrList, nil
 }
 
+// aliDescribeAvailableResourceWithInstanceType returns the zones that report the instance type.
+// An empty zoneId queries the whole region. A response without AvailableZones means the instance
+// type is not offered in the queried scope, so it is returned as an empty list instead of an error.
 func aliDescribeAvailableResourceWithInstanceType(ecsClient *ecs2014.Client, regionId, zoneId, instanceType string) ([]*ecs2014.DescribeAvailableResourceResponseBodyAvailableZonesAvailableZone, error) {
 	emptyAz := make([]*ecs2014.DescribeAvailableResourceResponseBodyAvailableZonesAvailableZone, 0)
 	describeAvailableResourceRequest := &ecs2014.DescribeAvailableResourceRequest{
 		RegionId:            tea.String(regionId),
-		ZoneId:              tea.String(zoneId),
 		DestinationResource: tea.String("InstanceType"),
 		InstanceType:        tea.String(instanceType),
 	}
-	//cblogger.Debug(describeAvailableResourceRequest)
+	if zoneId != "" {
+		describeAvailableResourceRequest.ZoneId = tea.String(zoneId)
+	}
 	describeAvailableResourceResponse, err := ecsClient.DescribeAvailableResource(describeAvailableResourceRequest)
 	if err != nil {
 		return emptyAz, err
 	}
-	//cblogger.Debug(describeAvailableResourceResponse.Body)
 
-	if describeAvailableResourceResponse.Body.AvailableZones == nil {
-		// in case of invalid instanceType
-		err = fmt.Errorf("no available zone")
-		return emptyAz, err
+	if describeAvailableResourceResponse.Body == nil || describeAvailableResourceResponse.Body.AvailableZones == nil {
+		return emptyAz, nil
 	}
 
 	return describeAvailableResourceResponse.Body.AvailableZones.AvailableZone, nil
 }
 
-func (ach *AlibabaClusterHandler) isAvailableInstanceType(regionId, zoneId, instanceType string) (bool, error) {
-	availableZones, err := aliDescribeAvailableResourceWithInstanceType(ach.EcsClient, regionId, zoneId, instanceType)
+// getVSwitchZoneIds returns the distinct zone IDs of the given VSwitches, in input order.
+func getVSwitchZoneIds(vswitches []*vpc2016.DescribeVSwitchesResponseBodyVSwitchesVSwitch) []string {
+	zoneIds := []string{}
+	seen := map[string]bool{}
+	for _, vs := range vswitches {
+		zoneId := tea.StringValue(vs.ZoneId)
+		if zoneId == "" || seen[zoneId] {
+			continue
+		}
+		seen[zoneId] = true
+		zoneIds = append(zoneIds, zoneId)
+	}
+	return zoneIds
+}
+
+// getAvailableZonesForInstanceType returns the subset of zoneIds in which the instance type is
+// currently available. The node pool is placed on the VPC's VSwitches, so the check must use the
+// VSwitch zones; DescribeClusterDetail.zone_id of a managed cluster is not the node zone.
+func (ach *AlibabaClusterHandler) getAvailableZonesForInstanceType(regionId string, zoneIds []string, instanceType string) ([]string, error) {
+	availableZones, err := aliDescribeAvailableResourceWithInstanceType(ach.EcsClient, regionId, "", instanceType)
 	if err != nil {
-		err = fmt.Errorf("failed to describe available resource with instance type(%s): %v", instanceType, err)
-		return false, err
+		return nil, fmt.Errorf("failed to describe available resource with instance type(%s): %v", instanceType, err)
 	}
 
-	isAvailable := false
+	regionAvailable := map[string]bool{}
 	for _, az := range availableZones {
 		if strings.EqualFold(tea.StringValue(az.Status), "Available") {
-			isAvailable = true
+			regionAvailable[tea.StringValue(az.ZoneId)] = true
 		}
 	}
 
-	return isAvailable, nil
+	matched := []string{}
+	for _, zoneId := range zoneIds {
+		if regionAvailable[zoneId] {
+			matched = append(matched, zoneId)
+		}
+	}
+	return matched, nil
 }
 
 func aliDescribeInternetNatGatewaysInVpc(vpcClient *vpc2016.Client, regionId, vpcId string) ([]*vpc2016.DescribeNatGatewaysResponseBodyNatGatewaysNatGateway, error) {
@@ -2391,23 +2331,6 @@ func waitUntilEipIsStatus(vpcClient *vpc2016.Client, regionId, eipId, natGateway
 		time.Sleep(3 * time.Second)
 	}
 	return waitingErr
-}
-
-func waitUntilEipAllocationIsStatus(vpcClient *vpc2016.Client, regionId, allocationId, status string) error {
-	for i := 0; i < 30; i++ {
-		req := &vpc2016.DescribeEipAddressesRequest{
-			RegionId:     tea.String(regionId),
-			AllocationId: tea.String(allocationId),
-		}
-		resp, err := vpcClient.DescribeEipAddresses(req)
-		if err == nil && resp.Body != nil && resp.Body.EipAddresses != nil && len(resp.Body.EipAddresses.EipAddress) > 0 {
-			if strings.EqualFold(tea.StringValue(resp.Body.EipAddresses.EipAddress[0].Status), status) {
-				return nil
-			}
-		}
-		time.Sleep(2 * time.Second)
-	}
-	return fmt.Errorf("timeout waiting for EIP(%s) to become %s", allocationId, status)
 }
 
 func aliCreateSnatEntryForVpc(vpcClient *vpc2016.Client, regionId, snatTableId, snatIp, srcCidr string) error {
