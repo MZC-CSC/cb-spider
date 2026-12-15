@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/dns/armdns"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/compute/armcompute/v8"
@@ -278,7 +279,14 @@ func (ac *AzureClusterHandler) DeleteCluster(clusterIID irs.IID) (deleteResult b
 	hiscallInfo := GetCallLogScheme(ac.Region, call.CLUSTER, clusterIID.NameId, "DeleteCluster()")
 	start := call.Start()
 
-	if err := ac.CleanCluster(clusterIID.NameId); err != nil {
+	clusterName, err := clusterNameFromIID(clusterIID)
+	if err != nil {
+		delErr := fmt.Errorf("failed to delete cluster: %w", err)
+		cblogger.Error(delErr.Error())
+		LoggingError(hiscallInfo, delErr)
+		return false, delErr
+	}
+	if err := ac.CleanCluster(clusterName); err != nil {
 		delErr := fmt.Errorf("Failed to Delete Cluster. err = %w", err)
 		cblogger.Error(delErr.Error())
 		LoggingError(hiscallInfo, delErr)
@@ -640,34 +648,33 @@ func setterClusterInfo(cluster *armcontainerservice.ManagedCluster,
 	return clusterInfo, nil
 }
 
-func getClusterStatus(cluster *armcontainerservice.ManagedCluster) (resultStatus irs.ClusterStatus) {
-	defer func() {
-		if r := recover(); r != nil {
-			resultStatus = irs.ClusterInactive
+func getClusterStatus(cluster *armcontainerservice.ManagedCluster) irs.ClusterStatus {
+	if cluster == nil || cluster.Properties == nil || cluster.Properties.ProvisioningState == nil {
+		return irs.ClusterInactive
+	}
+	powerState := armcontainerservice.Code("")
+	if cluster.Properties.PowerState != nil && cluster.Properties.PowerState.Code != nil {
+		powerState = *cluster.Properties.PowerState.Code
+	}
+	return clusterStatusFromStates(*cluster.Properties.ProvisioningState, powerState)
+}
+
+// clusterStatusFromStates maps the AKS provisioning state and power state to a cluster status.
+// A stopped cluster also has the provisioning state "Succeeded", so it is Active only when it is running.
+func clusterStatusFromStates(provisioningState string, powerState armcontainerservice.Code) irs.ClusterStatus {
+	switch provisioningState {
+	case "Creating":
+		return irs.ClusterCreating
+	case "Deleting":
+		return irs.ClusterDeleting
+	case "Updating", "Upgrading", "Scaling", "Starting", "Stopping":
+		return irs.ClusterUpdating
+	case "Succeeded":
+		if powerState == armcontainerservice.CodeRunning {
+			return irs.ClusterActive
 		}
-	}()
-	resultStatus = irs.ClusterInactive
-	if cluster.Properties.ProvisioningState == nil || cluster.Properties.PowerState == nil {
-		return resultStatus
 	}
-	provisioningState := *cluster.Properties.ProvisioningState
-	powerState := *cluster.Properties.PowerState.Code
-	if powerState != armcontainerservice.CodeRunning {
-		resultStatus = irs.ClusterInactive
-	}
-	if provisioningState == "Creating" {
-		resultStatus = irs.ClusterCreating
-	}
-	if provisioningState == "Succeeded" {
-		resultStatus = irs.ClusterActive
-	}
-	if provisioningState == "Deleting" {
-		resultStatus = irs.ClusterDeleting
-	}
-	if provisioningState == "Updating" || provisioningState == "Upgrading" {
-		resultStatus = irs.ClusterUpdating
-	}
-	return resultStatus
+	return irs.ClusterInactive
 }
 
 func getAddonInfo(cluster *armcontainerservice.ManagedCluster) (info irs.AddonsInfo, err error) {
@@ -976,18 +983,18 @@ func checkValidationNodeGroups(nodeGroups []irs.NodeGroupInfo, virtualMachineSiz
 		}
 	}
 
-	// Azure의 SSH키는 클러스터 의존, NodeGroup에 의존하지 않음
+	// Azure's SSH key belongs to the cluster, not the NodeGroup
 	var sshKeyIID *irs.IID
 	for i, nodeGroup := range nodeGroups {
 		// require Name
 		if nodeGroup.IId.NameId == "" {
 			return errors.New("nodeGroup Name Empty")
 		}
-		// image지정 제공 안함(Azure에서 기본적으로 매핑.)
+		// image cannot be specified (Azure maps it by default)
 		if nodeGroup.ImageIID.NameId != "" || nodeGroup.ImageIID.SystemId != "" {
 			return errors.New("The Cluster in Azure does not provide Image Designation. Please remove the name of the image and try")
 		}
-		// vmSpec CPU 2이상
+		// vmSpec requires 2 or more CPUs
 		if nodeGroup.VMSpecName == "" {
 			return errors.New("nodeGroup VMSpecName Empty")
 		}
@@ -999,7 +1006,7 @@ func checkValidationNodeGroups(nodeGroups []irs.NodeGroupInfo, virtualMachineSiz
 			sshKeyIID = &keyIID
 		}
 		if i != 0 && sshKeyIID != nil {
-			// NameId, SystemId 둘다 값이 있음
+			// both NameId and SystemId have values
 			if nodeGroup.KeyPairIID.NameId != "" && nodeGroup.KeyPairIID.SystemId != "" {
 				if nodeGroup.KeyPairIID.NameId != sshKeyIID.NameId || nodeGroup.KeyPairIID.SystemId != sshKeyIID.SystemId {
 					return errors.New("the SSHkey in the Azure Cluster NodeGroup must all be the same")
@@ -1034,7 +1041,7 @@ func checkValidationNodeGroups(nodeGroups []irs.NodeGroupInfo, virtualMachineSiz
 		if !checkVMSpecCore {
 			return errors.New(fmt.Sprintf("VMSpec for nodeGroup must have at least 2 cores."))
 		}
-		// RootDiskType 제공하지 않음 PremiumSSD
+		// RootDiskType is not provided; PremiumSSD
 		if !(nodeGroup.RootDiskType == "" || strings.ToLower(nodeGroup.RootDiskType) == "default" || strings.ToLower(nodeGroup.RootDiskType) == "PremiumSSD") {
 			return errors.New(fmt.Sprintf("The RootDiskType of the Azure Cluster NodeGroup provides Premium SSDs only. Set the RootDiskType of NodeGroup to default or Premium SSD."))
 		}
@@ -1047,24 +1054,31 @@ func checkValidationNodeGroups(nodeGroups []irs.NodeGroupInfo, virtualMachineSiz
 		}
 		// ??? KeyPairIID
 
-		// OnAutoScaling + MinNodeSize
-		// MaxNodeSize
-		// DesiredNodeSize
-		if nodeGroup.OnAutoScaling && nodeGroup.MinNodeSize < 1 {
-			return errors.New(fmt.Sprintf("MinNodeSize must be greater than 0 when OnAutoScaling is enabled."))
+		// OnAutoScaling + MinNodeSize / MaxNodeSize / DesiredNodeSize
+		if err := checkNodeGroupScaleValid(nodeGroup); err != nil {
+			return err
 		}
-		if nodeGroup.MinNodeSize > 0 && !nodeGroup.OnAutoScaling {
-			return errors.New(fmt.Sprintf("If MinNodeSize is specified, OnAutoScaling must be enabled."))
-		}
-		if nodeGroup.MinNodeSize > 0 && (nodeGroup.MinNodeSize > nodeGroup.MaxNodeSize) {
-			return errors.New(fmt.Sprintf("MaxNodeSize must be greater than MinNodeSize."))
-		}
-		if nodeGroup.MinNodeSize > 0 && (nodeGroup.DesiredNodeSize < nodeGroup.MinNodeSize) {
-			return errors.New(fmt.Sprintf("DesiredNodeSize must be greater than or equal to MinNodeSize."))
-		}
-		if nodeGroup.MaxNodeSize > 1000 {
-			return errors.New(fmt.Sprintf("MaxNodeSize must be 1000 or less."))
-		}
+	}
+	return nil
+}
+
+// checkNodeGroupScaleValid validates the scaling fields of a node group request.
+// It is shared by CreateCluster and AddNodeGroup so both paths accept the same request shapes.
+func checkNodeGroupScaleValid(nodeGroup irs.NodeGroupInfo) error {
+	if nodeGroup.OnAutoScaling && nodeGroup.MinNodeSize < 1 {
+		return errors.New(fmt.Sprintf("MinNodeSize must be greater than 0 when OnAutoScaling is enabled."))
+	}
+	if nodeGroup.MinNodeSize > 0 && !nodeGroup.OnAutoScaling {
+		return errors.New(fmt.Sprintf("If MinNodeSize is specified, OnAutoScaling must be enabled."))
+	}
+	if nodeGroup.MinNodeSize > 0 && (nodeGroup.MinNodeSize > nodeGroup.MaxNodeSize) {
+		return errors.New(fmt.Sprintf("MaxNodeSize must be greater than MinNodeSize."))
+	}
+	if nodeGroup.MinNodeSize > 0 && (nodeGroup.DesiredNodeSize < nodeGroup.MinNodeSize) {
+		return errors.New(fmt.Sprintf("DesiredNodeSize must be greater than or equal to MinNodeSize."))
+	}
+	if nodeGroup.MaxNodeSize > 1000 {
+		return errors.New(fmt.Sprintf("MaxNodeSize must be 1000 or less."))
 	}
 	return nil
 }
@@ -1093,8 +1107,23 @@ func (ac *AzureClusterHandler) generateDnsZone(clusterName string) (string, erro
 	return *resp.Zone.ID, nil
 }
 
+// deleteDnsZone best-effort deletes the <clusterName>.com DNS zone created by
+// generateDnsZone. Failures are only logged.
+func (ac *AzureClusterHandler) deleteDnsZone(clusterName string) {
+	zoneName := fmt.Sprintf("%s.com", clusterName)
+	poller, err := ac.DnsZonesClient.BeginDelete(ac.Ctx, ac.Region.Region, zoneName, nil)
+	if err != nil {
+		cblogger.Warnf("failed to begin deleting DNS zone %q during cluster creation cleanup: %v", zoneName, err)
+		return
+	}
+	if _, err := poller.PollUntilDone(ac.Ctx, nil); err != nil {
+		cblogger.Warnf("failed to delete DNS zone %q during cluster creation cleanup: %v", zoneName, err)
+		return
+	}
+	cblogger.Infof("DNS zone %q deleted during cluster creation cleanup", zoneName)
+}
+
 func checkValidationCreateCluster(clusterReqInfo irs.ClusterInfo, virtualMachineSizesClient *armcompute.VirtualMachineSizesClient, regionInfo idrv.RegionInfo, ctx context.Context) error {
-	// nodegroup 확인
 	err := checkValidationNodeGroups(clusterReqInfo.NodeGroupList, virtualMachineSizesClient, regionInfo, ctx)
 	// network
 	if err != nil {
@@ -1103,8 +1132,8 @@ func checkValidationCreateCluster(clusterReqInfo irs.ClusterInfo, virtualMachine
 	return nil
 }
 
-func createCluster(clusterReqInfo irs.ClusterInfo, ac *AzureClusterHandler) error {
-	err := checkValidationCreateCluster(clusterReqInfo, ac.VirtualMachineSizesClient, ac.Region, ac.Ctx)
+func createCluster(clusterReqInfo irs.ClusterInfo, ac *AzureClusterHandler) (err error) {
+	err = checkValidationCreateCluster(clusterReqInfo, ac.VirtualMachineSizesClient, ac.Region, ac.Ctx)
 	if err != nil {
 		return err
 	}
@@ -1136,6 +1165,14 @@ func createCluster(clusterReqInfo irs.ClusterInfo, ac *AzureClusterHandler) erro
 	if err != nil {
 		return fmt.Errorf("failed to create dns zone: %v", err)
 	}
+	// The DNS zone is created before the cluster. If a later step fails, the
+	// caller (CreateCluster) does not run CleanCluster, so remove the zone here
+	// to avoid leaving an orphaned <clusterName>.com zone.
+	defer func() {
+		if err != nil {
+			ac.deleteDnsZone(clusterReqInfo.IId.NameId)
+		}
+	}()
 
 	ingressProfile := generateIngressProfile(&zoneID)
 
@@ -1178,12 +1215,37 @@ func createCluster(clusterReqInfo irs.ClusterInfo, ac *AzureClusterHandler) erro
 	return nil
 }
 
+// clusterNameFromIID returns the AKS cluster name of an IID. The name in the SystemId (the resource ID)
+// is used first, so a request that carries only the SystemId deletes the right cluster.
+func clusterNameFromIID(clusterIID irs.IID) (string, error) {
+	if clusterIID.SystemId != "" {
+		name, err := GetClusterNameById(clusterIID.SystemId)
+		if err != nil {
+			return "", fmt.Errorf("invalid cluster SystemId %q: %w", clusterIID.SystemId, err)
+		}
+		return name, nil
+	}
+	if clusterIID.NameId == "" {
+		return "", errors.New("invalid cluster IID: both NameId and SystemId are empty")
+	}
+	return clusterIID.NameId, nil
+}
+
+// isAzureNotFound reports whether err is an Azure 404 Not Found response.
+func isAzureNotFound(err error) bool {
+	var respErr *azcore.ResponseError
+	return errors.As(err, &respErr) && respErr.StatusCode == http.StatusNotFound
+}
+
+// CleanCluster deletes the cluster and then its <clusterName>.com DNS zone. A cluster or zone that is
+// already gone counts as deleted, so a delete that failed after the cluster was removed can be retried.
 func (ac *AzureClusterHandler) CleanCluster(clusterName string) error {
 	delPoller, err := ac.ManagedClustersClient.BeginDelete(ac.Ctx, ac.Region.Region, clusterName, nil)
 	if err != nil {
-		return fmt.Errorf("failed to begin deleting cluster %q: %w", clusterName, err)
-	}
-	if _, err := delPoller.PollUntilDone(ac.Ctx, nil); err != nil {
+		if !isAzureNotFound(err) {
+			return fmt.Errorf("failed to begin deleting cluster %q: %w", clusterName, err)
+		}
+	} else if _, err := delPoller.PollUntilDone(ac.Ctx, nil); err != nil && !isAzureNotFound(err) {
 		return fmt.Errorf("failed to delete cluster %q: %w", clusterName, err)
 	}
 
@@ -1191,10 +1253,13 @@ func (ac *AzureClusterHandler) CleanCluster(clusterName string) error {
 
 	dnsPoller, err := ac.DnsZonesClient.BeginDelete(ac.Ctx, ac.Region.Region, zoneName, nil)
 	if err != nil {
-		return fmt.Errorf("failed to begin deleting DNS zone %q: %w", zoneName, err)
+		if isAzureNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("the cluster %q was deleted, but deleting its DNS zone %q failed: %w", clusterName, zoneName, err)
 	}
-	if _, err := dnsPoller.PollUntilDone(ac.Ctx, nil); err != nil {
-		return fmt.Errorf("failed to delete DNS zone %q: %w", zoneName, err)
+	if _, err := dnsPoller.PollUntilDone(ac.Ctx, nil); err != nil && !isAzureNotFound(err) {
+		return fmt.Errorf("the cluster %q was deleted, but deleting its DNS zone %q failed: %w", clusterName, zoneName, err)
 	}
 
 	return nil
@@ -1314,8 +1379,6 @@ func generatorServiceCidrDNSServiceIP(subnetCidr string) (ServiceCidr string, DN
 			break
 		}
 	}
-	// 허용 범위중 서브넷 범위중 가장 큰 ?.?.?.?/9 대역이여도,
-	//ServiceCidr = fmt.Sprintf("10.128.0.0/%d", networkRange)
 	if ServiceCidr == "" {
 		return "", "", errors.New("the cidr on the current subnet and the serviceCidr on the cb-spider are overlapping. The areas of ServiceCidr checking for superposition in cb-spider are 10.0.0.0/16 to 10.255.0.0/16, and 172.16.0.0 to 172.29.0")
 	}
@@ -1442,8 +1505,14 @@ func generateAgentPoolProfileProperties(nodeGroupInfo irs.NodeGroupInfo, subnet 
 		Mode:               (*armcontainerservice.AgentPoolMode)(toStrPtr(string(armcontainerservice.AgentPoolModeSystem))), // User? System?
 		EnableNodePublicIP: toBoolPtr(true),
 		EnableAutoScaling:  toBoolPtr(nodeGroupInfo.OnAutoScaling),
-		// MinCount가 있으려면 true 여야함
+		// must be true for MinCount to apply
 		VnetSubnetID: subnet.ID,
+	}
+	// Azure rejects minCount/maxCount when enableAutoScaling is false,
+	// so leave them unset for a manually scaled agent pool (same as generateAgentPoolProfile).
+	if !nodeGroupInfo.OnAutoScaling {
+		agentPoolProfileProperties.MinCount = nil
+		agentPoolProfileProperties.MaxCount = nil
 	}
 
 	if !strings.EqualFold(ac.Region.Zone, "") {
@@ -1480,7 +1549,7 @@ func generateAgentPoolProfile(nodeGroupInfo irs.NodeGroupInfo, subnet armnetwork
 		Mode:               (*armcontainerservice.AgentPoolMode)(toStrPtr(string(armcontainerservice.AgentPoolModeSystem))), // User? System?
 		EnableNodePublicIP: toBoolPtr(true),
 		EnableAutoScaling:  toBoolPtr(nodeGroupInfo.OnAutoScaling),
-		// MinCount가 있으려면 true 여야함
+		// must be true for MinCount to apply
 		VnetSubnetID: subnet.ID,
 	}
 	if !nodeGroupInfo.OnAutoScaling {
@@ -1550,6 +1619,51 @@ func sliceSecurityGroupRuleINAndOUT(copySourceSGRules []*armnetwork.SecurityRule
 	return inboundRules, outboundRules, nil
 }
 
+const (
+	securityRulePutMaxTry    = 10
+	securityRulePutRetryWait = 15 * time.Second
+)
+
+// putSecurityRuleWithRetry creates or updates one rule of a security group and retries when Azure cancels
+// or rejects it because another operation is changing the same security group. While an AKS cluster is
+// being created, AKS itself updates its base security group (PutNetworkSecurityGroupOperation), which
+// cancels a concurrent rule put with "CanceledAndSupersededDueToAnotherOperation" (observed). Putting the
+// same rule again is idempotent.
+func putSecurityRuleWithRetry(securityRulesClient *armnetwork.SecurityRulesClient, ctx context.Context,
+	resourceGroup string, securityGroupName string, ruleName string, rule armnetwork.SecurityRule) error {
+	var lastErr error
+	for try := 1; try <= securityRulePutMaxTry; try++ {
+		poller, err := securityRulesClient.BeginCreateOrUpdate(ctx, resourceGroup, securityGroupName, ruleName, rule, nil)
+		if err == nil {
+			_, err = poller.PollUntilDone(ctx, nil)
+		}
+		if err == nil {
+			return nil
+		}
+		if !isRetryableSecurityGroupConflict(err) {
+			return err
+		}
+		lastErr = err
+		cblogger.Warnf("put security rule %s of %s was canceled or conflicted with another operation (try %d/%d); retrying in %s: %v",
+			ruleName, securityGroupName, try, securityRulePutMaxTry, securityRulePutRetryWait, err)
+		time.Sleep(securityRulePutRetryWait)
+	}
+	return fmt.Errorf("failed to put security rule %s of %s after %d tries: %w", ruleName, securityGroupName, securityRulePutMaxTry, lastErr)
+}
+
+// isRetryableSecurityGroupConflict reports whether an error is caused by another operation on the same
+// security group (canceled/superseded operation, operation in progress or conflict).
+func isRetryableSecurityGroupConflict(err error) bool {
+	msg := err.Error()
+	for _, code := range []string{"CanceledAndSupersededDueToAnotherOperation", "AnotherOperationInProgress",
+		"RetryableError", "Conflict"} {
+		if strings.Contains(msg, code) {
+			return true
+		}
+	}
+	return false
+}
+
 func applySecurityGroupList(sourceSecurity armnetwork.SecurityGroup, targetSecurityGroupList []armnetwork.SecurityGroup, SecurityRulesClient *armnetwork.SecurityRulesClient, ctx context.Context) error {
 	sourceSGRules := sourceSecurity.Properties.SecurityRules
 	for _, targetsg := range targetSecurityGroupList {
@@ -1563,7 +1677,7 @@ func applySecurityGroupList(sourceSecurity armnetwork.SecurityGroup, targetSecur
 			update := inboundsgRule
 			update.Properties.Priority = inboundsgRule.Properties.Priority
 			if *update.Properties.Priority >= 500 {
-				// AKS baseRule 회피: +100 offset to avoid conflicts with AKS default rules.
+				// +100 offset to avoid conflicts with AKS default rules.
 				// Skip rules whose adjusted priority would exceed Azure's 4096 limit.
 				adjusted := *inboundsgRule.Properties.Priority + 100
 				if adjusted > 4096 {
@@ -1572,24 +1686,14 @@ func applySecurityGroupList(sourceSecurity armnetwork.SecurityGroup, targetSecur
 				}
 				update.Properties.Priority = &adjusted
 			}
-			poller, err := SecurityRulesClient.BeginCreateOrUpdate(ctx, sgresourceGroup, *targetsg.Name, *inboundsgRule.Name, *update, nil)
-			if err != nil {
-				return err
-			}
-			_, err = poller.PollUntilDone(ctx, nil)
-			if err != nil {
+			if err := putSecurityRuleWithRetry(SecurityRulesClient, ctx, sgresourceGroup, *targetsg.Name, *inboundsgRule.Name, *update); err != nil {
 				return err
 			}
 		}
 		for _, outboundsgRule := range outboundsgRules {
 			update := outboundsgRule
 			update.Properties.Priority = outboundsgRule.Properties.Priority
-			poller, err := SecurityRulesClient.BeginCreateOrUpdate(ctx, sgresourceGroup, *targetsg.Name, *outboundsgRule.Name, *update, nil)
-			if err != nil {
-				return err
-			}
-			_, err = poller.PollUntilDone(ctx, nil)
-			if err != nil {
+			if err := putSecurityRuleWithRetry(SecurityRulesClient, ctx, sgresourceGroup, *targetsg.Name, *outboundsgRule.Name, *update); err != nil {
 				return err
 			}
 		}
@@ -1667,7 +1771,7 @@ func applySecurityGroup(clusterIID irs.IID, sourceSecurityGroupIID irs.IID, clus
 	//}
 	err = applySecurityGroupList(*sourceSecurityGroup, []armnetwork.SecurityGroup{clusterBaseSecurityGroup}, securityRulesClient, ctx)
 	return err
-	// virtualMachineScaleSet에서, VirtualMachineProfile.NetworkProfile.NetworkInterfaceConfigurations에서 Primary 확인 후, NetworkSecurityGroup를 가져와, 수정
+	// in the virtualMachineScaleSet, find the Primary under VirtualMachineProfile.NetworkProfile.NetworkInterfaceConfigurations, then fetch and modify its NetworkSecurityGroup
 }
 
 func checkAutoScaleModeNodeGroupScaleValid(desiredNodeSize int, minNodeSize int, maxNodeSize int) error {
@@ -1700,6 +1804,9 @@ func menualScaleModechangeNodeGroupScaling(cluster armcontainerservice.ManagedCl
 	updateAgentPool := agentPool
 	desiredNodeSizeInt32 := int32(desiredNodeSize)
 	updateAgentPool.Properties.Count = &desiredNodeSizeInt32
+	// Azure rejects minCount/maxCount when enableAutoScaling is false.
+	updateAgentPool.Properties.MinCount = nil
+	updateAgentPool.Properties.MaxCount = nil
 	_, err = agentPoolsClient.BeginCreateOrUpdate(ctx, region.Region, *cluster.Name, *agentPool.Name, updateAgentPool, nil)
 	if err != nil {
 		return irs.NodeGroupInfo{}, errors.New(fmt.Sprintf("failed scalingChange agentPool err = %s", err.Error()))
@@ -1782,7 +1889,7 @@ func changeNodeGroupScaling(cluster armcontainerservice.ManagedCluster, nodeGrou
 	if targetAgentPool == nil {
 		return irs.NodeGroupInfo{}, errors.New("failed scalingChange agentPool err = not Exist NodeGroup")
 	}
-	if *targetAgentPool.Properties.EnableAutoScaling {
+	if targetAgentPool.Properties.EnableAutoScaling != nil && *targetAgentPool.Properties.EnableAutoScaling {
 		// AutoScale
 		return autoScaleModechangeNodeGroupScaling(cluster, *targetAgentPool, desiredNodeSize, minNodeSize, maxNodeSize, managedClustersClient, agentPoolsClient, virtualMachineScaleSetsClient, virtualMachineScaleSetVMsClient, credentialInfo, region, ctx)
 	} else {
@@ -1829,7 +1936,8 @@ func autoScalingChange(cluster armcontainerservice.ManagedCluster, nodeGroupIID 
 	if targetAgentPool == nil {
 		return errors.New("failed autoScalingChange agentPool err = not Exist NodeGroup")
 	}
-	if *targetAgentPool.Properties.EnableAutoScaling == autoScalingSet {
+	currentAutoScaling := targetAgentPool.Properties.EnableAutoScaling != nil && *targetAgentPool.Properties.EnableAutoScaling
+	if currentAutoScaling == autoScalingSet {
 		return errors.New("failed autoScalingChange agentPool err = already autoScaling status Equal")
 	}
 	updateAgentPool := *targetAgentPool
@@ -1841,7 +1949,7 @@ func autoScalingChange(cluster armcontainerservice.ManagedCluster, nodeGroupIID 
 		updateAgentPool.Properties.MinCount = nil
 		updateAgentPool.Properties.MaxCount = nil
 	} else {
-		// TODO autoScale 시, Min, Max 값 필요
+		// TODO: Min and Max values are required when autoScale is enabled
 		minCount := int32(1)
 		updateAgentPool.Properties.MinCount = &minCount
 		updateAgentPool.Properties.MaxCount = updateAgentPool.Properties.Count
@@ -1954,6 +2062,10 @@ func addNodeGroupPool(cluster *armcontainerservice.ManagedCluster, nodeGroup irs
 	}
 	if existNodeGroup {
 		return irs.NodeGroupInfo{}, errors.New("failed add agentPool err = already Exist NodeGroup")
+	}
+	// Validate scaling fields with the same rules as CreateCluster
+	if err := checkNodeGroupScaleValid(nodeGroup); err != nil {
+		return irs.NodeGroupInfo{}, errors.New(fmt.Sprintf("failed add agentPool err = %s", err.Error()))
 	}
 	subnetId, err := getSubnetIdByAgentPoolProfiles(cluster.Properties.AgentPoolProfiles)
 	if err != nil {

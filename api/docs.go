@@ -431,6 +431,108 @@ const docTemplate = `{
                 }
             }
         },
+        "/allnic": {
+            "get": {
+                "description": "Retrieve a comprehensive list of all NICs associated with a specific connection, \u003cbr\u003e including those mapped between CB-Spider and the CSP, \u003cbr\u003e only registered in CB-Spider's metadata, \u003cbr\u003e and only existing in the CSP.",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "[NIC Management]"
+                ],
+                "summary": "List All NICs in a Connection",
+                "operationId": "list-all-nic",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "The name of the Connection to list NICs for",
+                        "name": "ConnectionName",
+                        "in": "query",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "List of all NICs within the specified connection, including NICs in CB-Spider only, CSP only, and mapped between both.",
+                        "schema": {
+                            "$ref": "#/definitions/spider.AllResourceListResponse"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request, possibly due to invalid query parameter",
+                        "schema": {
+                            "$ref": "#/definitions/spider.SimpleMsg"
+                        }
+                    },
+                    "404": {
+                        "description": "Resource Not Found",
+                        "schema": {
+                            "$ref": "#/definitions/spider.SimpleMsg"
+                        }
+                    },
+                    "500": {
+                        "description": "Internal Server Error",
+                        "schema": {
+                            "$ref": "#/definitions/spider.SimpleMsg"
+                        }
+                    }
+                }
+            }
+        },
+        "/allnicinfo": {
+            "get": {
+                "description": "Retrieve a comprehensive list of all NIC information associated with a specific connection, \u003cbr\u003e including those mapped between CB-Spider and the CSP, \u003cbr\u003e only registered in CB-Spider's metadata, \u003cbr\u003e and only existing in the CSP.",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "[NIC Management]"
+                ],
+                "summary": "List All NIC Info",
+                "operationId": "list-all-nic-info",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "The name of the Connection to list NIC information for",
+                        "name": "ConnectionName",
+                        "in": "query",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "List of all NIC information within the specified connection, including NICs in CB-Spider only, CSP only, and mapped between both.",
+                        "schema": {
+                            "$ref": "#/definitions/spider.AllResourceInfoListResponse"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request, possibly due to invalid query parameter",
+                        "schema": {
+                            "$ref": "#/definitions/spider.SimpleMsg"
+                        }
+                    },
+                    "404": {
+                        "description": "Resource Not Found",
+                        "schema": {
+                            "$ref": "#/definitions/spider.SimpleMsg"
+                        }
+                    },
+                    "500": {
+                        "description": "Internal Server Error",
+                        "schema": {
+                            "$ref": "#/definitions/spider.SimpleMsg"
+                        }
+                    }
+                }
+            }
+        },
         "/allnlb": {
             "get": {
                 "description": "Retrieve a comprehensive list of all Network Load Balancers (NLBs) associated with a specific connection, \u003cbr\u003e including those mapped between CB-Spider and the CSP, \u003cbr\u003e only registered in CB-Spider's metadata, \u003cbr\u003e and only existing in the CSP.",
@@ -514,6 +616,108 @@ const docTemplate = `{
                     },
                     "400": {
                         "description": "Bad Request, possibly due to invalid JSON structure or missing fields",
+                        "schema": {
+                            "$ref": "#/definitions/spider.SimpleMsg"
+                        }
+                    },
+                    "404": {
+                        "description": "Resource Not Found",
+                        "schema": {
+                            "$ref": "#/definitions/spider.SimpleMsg"
+                        }
+                    },
+                    "500": {
+                        "description": "Internal Server Error",
+                        "schema": {
+                            "$ref": "#/definitions/spider.SimpleMsg"
+                        }
+                    }
+                }
+            }
+        },
+        "/allpublicip": {
+            "get": {
+                "description": "Retrieve a comprehensive list of all PublicIPs associated with a specific connection, \u003cbr\u003e including those mapped between CB-Spider and the CSP, \u003cbr\u003e only registered in CB-Spider's metadata, \u003cbr\u003e and only existing in the CSP.",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "[PublicIP Management]"
+                ],
+                "summary": "List All PublicIPs in a Connection",
+                "operationId": "list-all-publicip",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "The name of the Connection to list PublicIPs for",
+                        "name": "ConnectionName",
+                        "in": "query",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "List of all PublicIPs within the specified connection, including PublicIPs in CB-Spider only, CSP only, and mapped between both.",
+                        "schema": {
+                            "$ref": "#/definitions/spider.AllResourceListResponse"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request, possibly due to invalid query parameter",
+                        "schema": {
+                            "$ref": "#/definitions/spider.SimpleMsg"
+                        }
+                    },
+                    "404": {
+                        "description": "Resource Not Found",
+                        "schema": {
+                            "$ref": "#/definitions/spider.SimpleMsg"
+                        }
+                    },
+                    "500": {
+                        "description": "Internal Server Error",
+                        "schema": {
+                            "$ref": "#/definitions/spider.SimpleMsg"
+                        }
+                    }
+                }
+            }
+        },
+        "/allpublicipinfo": {
+            "get": {
+                "description": "Retrieve a comprehensive list of all PublicIP information associated with a specific connection, \u003cbr\u003e including those mapped between CB-Spider and the CSP, \u003cbr\u003e only registered in CB-Spider's metadata, \u003cbr\u003e and only existing in the CSP.",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "[PublicIP Management]"
+                ],
+                "summary": "List All PublicIP Info",
+                "operationId": "list-all-publicip-info",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "The name of the Connection to list PublicIP information for",
+                        "name": "ConnectionName",
+                        "in": "query",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "List of all PublicIP information within the specified connection, including PublicIPs in CB-Spider only, CSP only, and mapped between both.",
+                        "schema": {
+                            "$ref": "#/definitions/spider.AllResourceInfoListResponse"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request, possibly due to invalid query parameter",
                         "schema": {
                             "$ref": "#/definitions/spider.SimpleMsg"
                         }
@@ -1486,6 +1690,122 @@ const docTemplate = `{
                     },
                     "500": {
                         "description": "Internal Server Error",
+                        "schema": {
+                            "$ref": "#/definitions/spider.SimpleMsg"
+                        }
+                    }
+                }
+            }
+        },
+        "/cluster/{Name}/autoscaler": {
+            "get": {
+                "description": "Get the node autoscaler of a Cluster (BuiltIn, Addon or None) and its scale-down settings, read through the CSP API. \u003cbr\u003e Support tells, per setting, whether the CSP API can read and write it (ReadWrite, ReadOnly, WriteOnly, NotSupported). \u003cbr\u003e Returns 501 when the driver does not support this API.",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "[Cluster Management]"
+                ],
+                "summary": "Get the Node Autoscaler of a Cluster",
+                "operationId": "get-cluster-autoscaler",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "The name of the Cluster",
+                        "name": "Name",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "The name of the Connection to use",
+                        "name": "ConnectionName",
+                        "in": "query",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "Node autoscaler of the Cluster",
+                        "schema": {
+                            "$ref": "#/definitions/spider.ClusterAutoscalerInfo"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request, possibly due to missing parameters",
+                        "schema": {
+                            "$ref": "#/definitions/spider.SimpleMsg"
+                        }
+                    },
+                    "500": {
+                        "description": "Internal Server Error",
+                        "schema": {
+                            "$ref": "#/definitions/spider.SimpleMsg"
+                        }
+                    },
+                    "501": {
+                        "description": "Not Implemented for this CSP",
+                        "schema": {
+                            "$ref": "#/definitions/spider.SimpleMsg"
+                        }
+                    }
+                }
+            },
+            "put": {
+                "description": "Change the scale-down settings of the node autoscaler of a Cluster through the CSP API. Only the settings given are changed. \u003cbr\u003e A setting that the CSP API cannot write (see Support in the GET result) is rejected with 501 before anything is changed. \u003cbr\u003e Ranges: minutes 1-1440, utilization threshold greater than 0 and at most 1. \u003cbr\u003e When Scope is NodeGroup (e.g., NHN), the change is applied to every node group of the Cluster.",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "[Cluster Management]"
+                ],
+                "summary": "Change the Scale-down Settings of a Cluster",
+                "operationId": "set-cluster-autoscaler",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "The name of the Cluster",
+                        "name": "Name",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "description": "Request body for changing the scale-down settings",
+                        "name": "ClusterAutoscalerSetRequest",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/spider.ClusterAutoscalerSetRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "Node autoscaler of the Cluster after the change",
+                        "schema": {
+                            "$ref": "#/definitions/spider.ClusterAutoscalerInfo"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request, possibly due to missing parameters",
+                        "schema": {
+                            "$ref": "#/definitions/spider.SimpleMsg"
+                        }
+                    },
+                    "500": {
+                        "description": "Internal Server Error, including out-of-range values",
+                        "schema": {
+                            "$ref": "#/definitions/spider.SimpleMsg"
+                        }
+                    },
+                    "501": {
+                        "description": "Not Implemented for this CSP or setting",
                         "schema": {
                             "$ref": "#/definitions/spider.SimpleMsg"
                         }
@@ -3649,6 +3969,66 @@ const docTemplate = `{
                 }
             }
         },
+        "/cspnic/{Id}": {
+            "delete": {
+                "description": "Delete a specified CSP NIC that is not managed by CB-Spider.",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "[NIC Management]"
+                ],
+                "summary": "Delete CSP NIC",
+                "operationId": "delete-csp-nic",
+                "parameters": [
+                    {
+                        "description": "Request body for deleting a CSP NIC",
+                        "name": "ConnectionRequest",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/spider.ConnectionRequest"
+                        }
+                    },
+                    {
+                        "type": "string",
+                        "description": "The CSP NIC ID to delete",
+                        "name": "Id",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "Result of the delete operation",
+                        "schema": {
+                            "$ref": "#/definitions/spider.BooleanInfo"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request, possibly due to invalid JSON structure or missing fields",
+                        "schema": {
+                            "$ref": "#/definitions/spider.SimpleMsg"
+                        }
+                    },
+                    "404": {
+                        "description": "Resource Not Found",
+                        "schema": {
+                            "$ref": "#/definitions/spider.SimpleMsg"
+                        }
+                    },
+                    "500": {
+                        "description": "Internal Server Error",
+                        "schema": {
+                            "$ref": "#/definitions/spider.SimpleMsg"
+                        }
+                    }
+                }
+            }
+        },
         "/cspnlb/{Id}": {
             "delete": {
                 "description": "Delete a specified CSP Network Load Balancer (NLB).",
@@ -3676,6 +4056,66 @@ const docTemplate = `{
                     {
                         "type": "string",
                         "description": "The CSP NLB ID to delete",
+                        "name": "Id",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "Result of the delete operation",
+                        "schema": {
+                            "$ref": "#/definitions/spider.BooleanInfo"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request, possibly due to invalid JSON structure or missing fields",
+                        "schema": {
+                            "$ref": "#/definitions/spider.SimpleMsg"
+                        }
+                    },
+                    "404": {
+                        "description": "Resource Not Found",
+                        "schema": {
+                            "$ref": "#/definitions/spider.SimpleMsg"
+                        }
+                    },
+                    "500": {
+                        "description": "Internal Server Error",
+                        "schema": {
+                            "$ref": "#/definitions/spider.SimpleMsg"
+                        }
+                    }
+                }
+            }
+        },
+        "/csppublicip/{Id}": {
+            "delete": {
+                "description": "Delete a specified CSP PublicIP that is not managed by CB-Spider.",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "[PublicIP Management]"
+                ],
+                "summary": "Delete CSP PublicIP",
+                "operationId": "delete-csp-publicip",
+                "parameters": [
+                    {
+                        "description": "Request body for deleting a CSP PublicIP",
+                        "name": "ConnectionRequest",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/spider.ConnectionRequest"
+                        }
+                    },
+                    {
+                        "type": "string",
+                        "description": "The CSP PublicIP ID to delete",
                         "name": "Id",
                         "in": "path",
                         "required": true
@@ -15136,7 +15576,7 @@ const docTemplate = `{
                     "type": "string"
                 },
                 "RecommendedSSLMode": {
-                    "description": "RecommendedSSLMode is the strongest of RDBMSSSLModeDisabled/VerifyCA/VerifyIdentity a\nclient can actually use against this instance, derived empirically rather than from CSP\nmetadata (no CSP exposes this directly):\n  - DISABLED: TLSInUse=false — the server offers no TLS at all (e.g. Alibaba/Tencent/NCP\n    with TLS turned off).\n  - VERIFY_CA: TLSInUse=true, but the server's certificate has no Subject Alternative Name\n    at all, so hostname verification (VERIFY_IDENTITY) will always fail regardless of\n    client config — e.g. MySQL's own auto-generated certs on OpenStack Trove/NHN Cloud\n    (see test/rdbms-mysql-test/tls-test/README.md's Known Caveats). Chain-only\n    verification against CACertificate above still works.\n  - VERIFY_IDENTITY: TLSInUse=true and the certificate carries a usable SAN (e.g. AWS,\n    Azure, GCP, IBM) — the strongest mode is safe to use.\nEmpty when TLSInUse=true but the certificate probe itself failed (see CACertificateError):\nthere's then no basis to tell VERIFY_CA and VERIFY_IDENTITY apart.",
+                    "description": "RecommendedSSLMode is the strongest of RDBMSSSLModeDisabled/VerifyCA/VerifyIdentity a\nclient can actually use against this instance, derived empirically rather than from CSP\nmetadata (no CSP exposes this directly):\n  - DISABLED: TLSInUse=false — the server offers no TLS at all (e.g. Alibaba/Tencent/NCP\n    with TLS turned off).\n  - VERIFY_CA: TLSInUse=true, but the server's certificate is not valid for the Endpoint\n    host, so hostname verification (VERIFY_IDENTITY) against the Endpoint always fails —\n    e.g. MySQL's own auto-generated certs without any Subject Alternative Name on OpenStack\n    Trove/NHN Cloud, or GCP, whose Endpoint is an IP while its certificate has only a DNS SAN\n    (see test/rdbms-mysql-test/tls-test/README.md's Known Caveats). Chain-only\n    verification against CACertificate above still works.\n  - VERIFY_IDENTITY: TLSInUse=true and the certificate is valid for the Endpoint host\n    (e.g. AWS, Azure, IBM) — the strongest mode is safe to use.\nEmpty when TLSInUse=true but the certificate probe itself failed (see CACertificateError):\nthere's then no basis to tell VERIFY_CA and VERIFY_IDENTITY apart.",
                     "type": "string"
                 },
                 "RequireSecureTransport": {
@@ -15584,6 +16024,172 @@ const docTemplate = `{
                     "items": {
                         "$ref": "#/definitions/spider.KeyValue"
                     }
+                }
+            }
+        },
+        "spider.ClusterAutoscalerInfo": {
+            "description": "Node Autoscaler Information of a Kubernetes Cluster",
+            "type": "object",
+            "required": [
+                "Mechanism"
+            ],
+            "properties": {
+                "KeyValueList": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/spider.KeyValue"
+                    }
+                },
+                "Mechanism": {
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/spider.ClusterAutoscalerMechanism"
+                        }
+                    ],
+                    "example": "BuiltIn"
+                },
+                "Scope": {
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/spider.ClusterAutoscalerScope"
+                        }
+                    ],
+                    "example": "Cluster"
+                },
+                "Settings": {
+                    "$ref": "#/definitions/spider.ClusterAutoscalerSettings"
+                },
+                "Support": {
+                    "$ref": "#/definitions/spider.ClusterAutoscalerSettingsSupport"
+                }
+            }
+        },
+        "spider.ClusterAutoscalerMechanism": {
+            "type": "string",
+            "enum": [
+                "BuiltIn",
+                "Addon",
+                "None"
+            ],
+            "x-enum-comments": {
+                "ClusterAutoscalerAddon": "a CSP add-on installed in the Cluster (e.g., IKS cluster-autoscaler)",
+                "ClusterAutoscalerBuiltIn": "run by the CSP control plane (e.g., AKS, GKE, TKE)",
+                "ClusterAutoscalerNone": "the CSP runs no node autoscaler; the user installs one (e.g., EKS)"
+            },
+            "x-enum-descriptions": [
+                "run by the CSP control plane (e.g., AKS, GKE, TKE)",
+                "a CSP add-on installed in the Cluster (e.g., IKS cluster-autoscaler)",
+                "the CSP runs no node autoscaler; the user installs one (e.g., EKS)"
+            ],
+            "x-enum-varnames": [
+                "ClusterAutoscalerBuiltIn",
+                "ClusterAutoscalerAddon",
+                "ClusterAutoscalerNone"
+            ]
+        },
+        "spider.ClusterAutoscalerScope": {
+            "type": "string",
+            "enum": [
+                "Cluster",
+                "NodeGroup"
+            ],
+            "x-enum-comments": {
+                "ClusterAutoscalerScopeCluster": "one setting for every node group of the Cluster",
+                "ClusterAutoscalerScopeNodeGroup": "per node group; a Cluster-wide change is applied to each node group"
+            },
+            "x-enum-descriptions": [
+                "one setting for every node group of the Cluster",
+                "per node group; a Cluster-wide change is applied to each node group"
+            ],
+            "x-enum-varnames": [
+                "ClusterAutoscalerScopeCluster",
+                "ClusterAutoscalerScopeNodeGroup"
+            ]
+        },
+        "spider.ClusterAutoscalerSettingSupport": {
+            "type": "string",
+            "enum": [
+                "ReadWrite",
+                "ReadOnly",
+                "WriteOnly",
+                "NotSupported"
+            ],
+            "x-enum-comments": {
+                "ClusterAutoscalerReadOnly": "the CSP fixes or only reports the value",
+                "ClusterAutoscalerWriteOnly": "the CSP API can set the value but cannot return it"
+            },
+            "x-enum-descriptions": [
+                "",
+                "the CSP fixes or only reports the value",
+                "the CSP API can set the value but cannot return it",
+                ""
+            ],
+            "x-enum-varnames": [
+                "ClusterAutoscalerReadWrite",
+                "ClusterAutoscalerReadOnly",
+                "ClusterAutoscalerWriteOnly",
+                "ClusterAutoscalerNotSupported"
+            ]
+        },
+        "spider.ClusterAutoscalerSettings": {
+            "description": "Scale-down settings of the node autoscaler of a Kubernetes Cluster",
+            "type": "object",
+            "properties": {
+                "ScaleDownDelayAfterAddMinutes": {
+                    "description": "no scale-down evaluation for this long after a scale-up",
+                    "type": "integer",
+                    "example": 10
+                },
+                "ScaleDownEnabled": {
+                    "type": "boolean",
+                    "example": true
+                },
+                "ScaleDownUnneededMinutes": {
+                    "description": "how long a node must be unneeded before it is removed",
+                    "type": "integer",
+                    "example": 10
+                },
+                "ScaleDownUtilizationThreshold": {
+                    "description": "0-1; a node below this requested share is a scale-down candidate",
+                    "type": "number",
+                    "example": 0.5
+                }
+            }
+        },
+        "spider.ClusterAutoscalerSettingsSupport": {
+            "type": "object",
+            "properties": {
+                "ScaleDownDelayAfterAddMinutes": {
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/spider.ClusterAutoscalerSettingSupport"
+                        }
+                    ],
+                    "example": "ReadWrite"
+                },
+                "ScaleDownEnabled": {
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/spider.ClusterAutoscalerSettingSupport"
+                        }
+                    ],
+                    "example": "ReadWrite"
+                },
+                "ScaleDownUnneededMinutes": {
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/spider.ClusterAutoscalerSettingSupport"
+                        }
+                    ],
+                    "example": "ReadWrite"
+                },
+                "ScaleDownUtilizationThreshold": {
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/spider.ClusterAutoscalerSettingSupport"
+                        }
+                    ],
+                    "example": "ReadWrite"
                 }
             }
         },
@@ -18765,6 +19371,22 @@ const docTemplate = `{
                 }
             }
         },
+        "spider.ClusterAutoscalerSetRequest": {
+            "type": "object",
+            "required": [
+                "ConnectionName",
+                "ReqInfo"
+            ],
+            "properties": {
+                "ConnectionName": {
+                    "type": "string",
+                    "example": "azure-connection"
+                },
+                "ReqInfo": {
+                    "$ref": "#/definitions/spider.ClusterAutoscalerSettings"
+                }
+            }
+        },
         "spider.ClusterChangeNodeGroupScalingRequest": {
             "type": "object",
             "required": [
@@ -19551,6 +20173,10 @@ const docTemplate = `{
                 },
                 "quotaInfoHandler": {
                     "description": "support: true, do not support: false",
+                    "type": "boolean"
+                },
+                "rdbms_VPC_SCOPED": {
+                    "description": "RDBMS_VPC_SCOPED: true if an RDBMS attaches to the whole VPC (network), so the CSP may\nallocate its IP from any Subnet of the VPC, not only the requested ones (e.g., OpenStack Trove).\nThe runtime then treats every Subnet of the VPC as in use while the RDBMS is being created.",
                     "type": "boolean"
                 },
                 "rdbmshandler": {

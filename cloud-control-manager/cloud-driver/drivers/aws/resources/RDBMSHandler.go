@@ -437,8 +437,54 @@ func (handler *AwsRDBMSHandler) CreateRDBMS(rdbmsReqInfo irs.RDBMSInfo) (irs.RDB
 	}
 	calllogger.Info(call.String(hiscallInfo))
 
-	rdbmsInfo := handler.convertDBInstanceToRDBMSInfo(result.DBInstance)
+	// Wait until the instance is available, so the caller does not treat an instance
+	// that is still being created as finished (e.g., the VPC/Subnet/SG it uses could
+	// otherwise be deleted while the creation is still in progress).
+	// On a wait failure the current info is returned without an error, so the instance
+	// is still registered and can be managed (deleted) later instead of becoming an orphan.
+	dbInstance := result.DBInstance
+	if waited, waitErr := handler.waitForDBInstanceAvailable(aws.StringValue(result.DBInstance.DBInstanceIdentifier)); waitErr != nil {
+		cblogger.Warnf("RDBMS %s was created but did not become available: %v", rdbmsReqInfo.IId.NameId, waitErr)
+		if waited != nil {
+			dbInstance = waited
+		}
+	} else {
+		dbInstance = waited
+	}
+
+	rdbmsInfo := handler.convertDBInstanceToRDBMSInfo(dbInstance)
 	return rdbmsInfo, nil
+}
+
+// waitForDBInstanceAvailable polls until the DB instance reaches "available".
+// It stops early when the instance enters a state it cannot leave by itself
+// (error, deleting or stopped) and returns the last described instance with an error.
+func (handler *AwsRDBMSHandler) waitForDBInstanceAvailable(dbInstanceId string) (*rds.DBInstance, error) {
+	maxWait := 60 * time.Minute
+	pollInterval := 30 * time.Second
+	deadline := time.Now().Add(maxWait)
+
+	var last *rds.DBInstance
+	for time.Now().Before(deadline) {
+		out, err := handler.Client.DescribeDBInstances(&rds.DescribeDBInstancesInput{
+			DBInstanceIdentifier: aws.String(dbInstanceId),
+		})
+		if err != nil {
+			cblogger.Warnf("DescribeDBInstances(%s) failed while waiting for available: %v; retrying", dbInstanceId, err)
+		} else if len(out.DBInstances) > 0 {
+			last = out.DBInstances[0]
+			status := aws.StringValue(last.DBInstanceStatus)
+			cblogger.Infof("AWS RDS instance %s status: %s", dbInstanceId, status)
+			switch convertRDSStatusToRDBMSStatus(status) {
+			case irs.RDBMSAvailable:
+				return last, nil
+			case irs.RDBMSError, irs.RDBMSDeleting, irs.RDBMSStopped:
+				return last, fmt.Errorf("DB instance %s entered state '%s'", dbInstanceId, status)
+			}
+		}
+		time.Sleep(pollInterval)
+	}
+	return last, fmt.Errorf("timeout waiting for DB instance %s to become available", dbInstanceId)
 }
 
 // ListRDBMS returns a list of all RDBMS instances.
@@ -515,8 +561,12 @@ func (handler *AwsRDBMSHandler) DeleteRDBMS(rdbmsIID irs.IID) (bool, error) {
 		subnetGroupName = aws.StringValue(descResult.DBInstances[0].DBSubnetGroup.DBSubnetGroupName)
 	}
 
+	// A previous delete request may still be running (e.g. a retry after a wait timeout): do not
+	// send the delete again (AWS rejects it with InvalidDBInstanceState), just wait for it
+	alreadyDeleting := len(descResult.DBInstances) > 0 && aws.StringValue(descResult.DBInstances[0].DBInstanceStatus) == "deleting"
+
 	// Disable deletion protection if enabled
-	if len(descResult.DBInstances) > 0 && aws.BoolValue(descResult.DBInstances[0].DeletionProtection) {
+	if !alreadyDeleting && len(descResult.DBInstances) > 0 && aws.BoolValue(descResult.DBInstances[0].DeletionProtection) {
 		modInput := &rds.ModifyDBInstanceInput{
 			DBInstanceIdentifier: aws.String(rdbmsIID.SystemId),
 			DeletionProtection:   aws.Bool(false),
@@ -536,27 +586,34 @@ func (handler *AwsRDBMSHandler) DeleteRDBMS(rdbmsIID irs.IID) (bool, error) {
 		DeleteAutomatedBackups: aws.Bool(true),
 	}
 
-	_, err = handler.Client.DeleteDBInstance(input)
-	hiscallInfo.ElapsedTime = call.Elapsed(start)
-	if err != nil {
-		if aerr, ok := err.(awserr.Error); ok {
-			cblogger.Error(aerr.Error())
+	if !alreadyDeleting {
+		_, err = handler.Client.DeleteDBInstance(input)
+		hiscallInfo.ElapsedTime = call.Elapsed(start)
+		if err != nil {
+			if aerr, ok := err.(awserr.Error); ok {
+				cblogger.Error(aerr.Error())
+			}
+			cblogger.Error(err)
+			LoggingError(hiscallInfo, err)
+			return false, err
 		}
+		calllogger.Info(call.String(hiscallInfo))
+	} else {
+		cblogger.Infof("DB instance %s is already being deleted; waiting for it", rdbmsIID.SystemId)
+	}
+
+	// DeleteDBInstance is async (deleting -> gone): wait until the instance is gone, so the
+	// caller does not drop the metadata of a live instance and a following subnet or VPC delete
+	// is not rejected because the instance still holds its network interfaces
+	if err := handler.waitForDBInstanceDeleted(rdbmsIID.SystemId); err != nil {
 		cblogger.Error(err)
 		LoggingError(hiscallInfo, err)
 		return false, err
 	}
-	calllogger.Info(call.String(hiscallInfo))
 
-	// Wait for deletion then clean up subnet group
+	// Clean up the subnet group that Spider created for this instance (best effort)
 	if subnetGroupName != "" && strings.HasPrefix(subnetGroupName, "cb-spider-") {
-		cblogger.Infof("Waiting for DB instance deletion to clean up subnet group: %s", subnetGroupName)
-		err := handler.waitForDBInstanceDeleted(rdbmsIID.SystemId)
-		if err != nil {
-			cblogger.Warnf("Failed to wait for DB instance deletion: %v", err)
-		} else {
-			handler.deleteDBSubnetGroup(subnetGroupName)
-		}
+		handler.deleteDBSubnetGroup(subnetGroupName)
 	}
 
 	return true, nil
@@ -626,27 +683,29 @@ func (handler *AwsRDBMSHandler) deleteDBSubnetGroup(groupName string) {
 }
 
 func (handler *AwsRDBMSHandler) waitForDBInstanceDeleted(dbInstanceId string) error {
-	maxWait := 30 * time.Minute
-	pollInterval := 30 * time.Second
-	deadline := time.Now().Add(maxWait)
-
-	for time.Now().Before(deadline) {
-		input := &rds.DescribeDBInstancesInput{
+	return waitUntilGone("DB instance "+dbInstanceId+" to be deleted", rdbmsDeleteWaitTimeout, rdbmsDeleteWaitInterval, func() (bool, error) {
+		out, err := handler.Client.DescribeDBInstances(&rds.DescribeDBInstancesInput{
 			DBInstanceIdentifier: aws.String(dbInstanceId),
-		}
-		_, err := handler.Client.DescribeDBInstances(input)
+		})
 		if err != nil {
-			if aerr, ok := err.(awserr.Error); ok {
-				if aerr.Code() == rds.ErrCodeDBInstanceNotFoundFault {
-					return nil // Instance deleted
-				}
+			if awsErrCode(err) == rds.ErrCodeDBInstanceNotFoundFault {
+				return true, nil
 			}
-			return err
+			return false, err
 		}
-		time.Sleep(pollInterval)
-	}
-	return fmt.Errorf("timeout waiting for DB instance %s to be deleted", dbInstanceId)
+		if len(out.DBInstances) == 0 {
+			return true, nil
+		}
+		cblogger.Infof("DB instance %s status while waiting for deletion: %s", dbInstanceId, aws.StringValue(out.DBInstances[0].DBInstanceStatus))
+		return false, nil
+	})
 }
+
+// Timeout and interval of the DB instance delete wait (variables so that tests can shorten them)
+var (
+	rdbmsDeleteWaitTimeout  = 30 * time.Minute
+	rdbmsDeleteWaitInterval = 20 * time.Second
+)
 
 func (handler *AwsRDBMSHandler) convertDBInstanceToRDBMSInfo(dbInstance *rds.DBInstance) irs.RDBMSInfo {
 	rdbmsInfo := irs.RDBMSInfo{}

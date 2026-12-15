@@ -49,6 +49,7 @@ import (
 	call "github.com/cloud-barista/cb-spider/cloud-control-manager/cloud-driver/call-log"
 	keycommon "github.com/cloud-barista/cb-spider/cloud-control-manager/cloud-driver/common"
 	sim "github.com/cloud-barista/cb-spider/cloud-control-manager/cloud-driver/drivers/kt/resources/info_manager/security_group_info_manager"
+	ktstore "github.com/cloud-barista/cb-spider/cloud-control-manager/cloud-driver/drivers/kt/resources/info_manager/store"
 	idrv "github.com/cloud-barista/cb-spider/cloud-control-manager/cloud-driver/interfaces"
 	irs "github.com/cloud-barista/cb-spider/cloud-control-manager/cloud-driver/interfaces/resources"
 )
@@ -107,21 +108,6 @@ func (vmHandler *KTVpcVMHandler) StartVM(vmReqInfo irs.VMReqInfo) (irs.VMInfo, e
 	}
 	cblogger.Infof("# vmSpec ID : [%s]", vmSpecId)
 
-	// Check Image Info.
-	// imageExist, imageErr := vmHandler.imageExists(vmReqInfo.ImageIID)
-	// if imageErr != nil {
-	// 	newErr := fmt.Errorf("Failed to Create VM. : [%v]", imageErr)
-	// 	cblogger.Error(newErr.Error())
-	// 	loggingError(callLogInfo, newErr)
-	// 	return irs.VMInfo{}, newErr
-	// }
-	// if !imageExist {
-	// 	newErr := fmt.Errorf("Failed to Create VM. The Image System ID [%s] does Not Exist", vmReqInfo.ImageIID.SystemId)
-	// 	cblogger.Error(newErr.Error())
-	// 	loggingError(callLogInfo, newErr)
-	// 	return irs.VMInfo{}, newErr
-	// }
-
 	createOpts := keys.CreateOptsExt{
 		KeyName: vmReqInfo.KeyPairIID.NameId, // Set KeyPair Name
 	}
@@ -133,22 +119,10 @@ func (vmHandler *KTVpcVMHandler) StartVM(vmReqInfo irs.VMReqInfo) (irs.VMInfo, e
 		FlavorRef:        vmSpecId,
 		AvailabilityZone: vmHandler.RegionInfo.Zone, // Caution : D1 flatform supports only 'zone'.
 		Networks: []servers.Network{
-			{UUID: vmReqInfo.SubnetIID.SystemId}, // Caution : Network 'Tier'의 id 값
+			{UUID: vmReqInfo.SubnetIID.SystemId}, // Caution : Network 'Tier' id
 		},
 		UsagePlanType: DefaultUsagePlan,
 	}
-
-	// // Get KeyPair Info (To get PublicKey info for cloud-init)
-	// var getOptsBuilder keys.GetOptsBuilder
-	// keyPair, err := keys.Get(vmHandler.VMClient, vmReqInfo.KeyPairIID.NameId, getOptsBuilder).Extract()
-	// if err != nil {
-	// 	newErr := fmt.Errorf("Failed to Get KeyPair Info. with the name : %v", err)
-	// 	cblogger.Error(newErr.Error())
-	// 	loggingError(callLogInfo, newErr)
-	// 	return irs.VMInfo{}, newErr
-	// }
-	// cblogger.Info("\n ### PublicKey : ")
-	// spew.Dump(keyPair.PublicKey)
 
 	// # Preparing for UserData String for Linux and Windows Platform
 	var initUserData *string
@@ -167,12 +141,16 @@ func (vmHandler *KTVpcVMHandler) StartVM(vmReqInfo irs.VMReqInfo) (irs.VMInfo, e
 			if strings.EqualFold(rootDiskSize, "") || strings.EqualFold(rootDiskSize, "default") {
 				rootDiskSize = DefaultWinRootDiskSize
 			}
-			initUserData, createErr = vmHandler.createWinInitUserData(vmReqInfo.VMUserPasswd)
+			if !vmReqInfo.SkipDefaultUserSetup { // skip: no Windows password script
+				initUserData, createErr = vmHandler.createWinInitUserData(vmReqInfo.VMUserPasswd)
+			}
 		} else {
 			if strings.EqualFold(rootDiskSize, "") || strings.EqualFold(rootDiskSize, "default") {
 				rootDiskSize = DefaultDiskSize
 			}
-			initUserData, createErr = vmHandler.createLinuxInitUserData(keyPairId)
+			if !vmReqInfo.SkipDefaultUserSetup { // skip: no cb-user template (and no local key store read)
+				initUserData, createErr = vmHandler.createLinuxInitUserData(keyPairId)
+			}
 		}
 		if createErr != nil {
 			newErr := fmt.Errorf("Failed to Create Cloud-Init Script : [%v]", createErr)
@@ -186,7 +164,9 @@ func (vmHandler *KTVpcVMHandler) StartVM(vmReqInfo irs.VMReqInfo) (irs.VMInfo, e
 			rootDiskSize = DefaultDiskSize
 		}
 		var createErr error
-		initUserData, createErr = vmHandler.createLinuxInitUserData(keyPairId)
+		if !vmReqInfo.SkipDefaultUserSetup { // skip: no cb-user template (and no local key store read)
+			initUserData, createErr = vmHandler.createLinuxInitUserData(keyPairId)
+		}
 		if createErr != nil {
 			newErr := fmt.Errorf("Failed to Create Cloud-Init Script with the KeyPairId : [%v]", createErr)
 			cblogger.Error(newErr.Error())
@@ -195,14 +175,21 @@ func (vmHandler *KTVpcVMHandler) StartVM(vmReqInfo irs.VMReqInfo) (irs.VMInfo, e
 		}
 	}
 
+	if vmReqInfo.SkipDefaultUserSetup {
+		// No CB-Spider script: the VM keeps the image's native account; the KeyPair is injected
+		// natively through KeyName. UserData is passed as-is (may be empty).
+		userData := vmReqInfo.UserData
+		initUserData = &userData
+	}
 	if vmReqInfo.UserData != "" && !vmReqInfo.WindowsType {
 		userData := vmReqInfo.UserData
 		initUserData = &userData
 	}
 	vmCreateOpts.UserData = []byte(*initUserData) // Apply cloud-init script
+	if vmReqInfo.SkipDefaultUserSetup && vmReqInfo.UserData == "" {
+		vmCreateOpts.UserData = nil // no user data at all
+	}
 	createOpts.CreateOptsBuilder = vmCreateOpts
-
-	// cblogger.Infof("# Image ID : [%s]", vmReqInfo.ImageIID.SystemId)
 
 	// Set VM Booting Source Type
 	// Note) In case of 'MyImage', SourceType is 'SourceImage', too.  Not 'volumeboot.SourceSnapshot'
@@ -211,7 +198,6 @@ func (vmHandler *KTVpcVMHandler) StartVM(vmReqInfo irs.VMReqInfo) (irs.VMInfo, e
 		bootSourceType = volumeboot.SourceImage // volumeboot.SourceType => "image"
 	} else if vmReqInfo.ImageType == irs.MyImage {
 		bootSourceType = volumeboot.SourceImage // volumeboot.SourceType => "image". Not "snapshot"
-		// bootSourceType = volumeboot.SourceSnapshot	// volumeboot.SourceType => "snapshot"
 	}
 
 	// When Root Volume Type is not specified, default to SSD
@@ -235,8 +221,6 @@ func (vmHandler *KTVpcVMHandler) StartVM(vmReqInfo irs.VMReqInfo) (irs.VMInfo, e
 		CreateOptsBuilder: createOpts,
 		BlockDevice:       blockDeviceSet,
 	}
-	// cblogger.Info("\n ### Boot Options : ")
-	// spew.Dump(bootOpts)
 
 	createResult := volumeboot.Create(vmHandler.VMClient, bootOpts)
 	vm, err := createResult.Extract()
@@ -258,7 +242,6 @@ func (vmHandler *KTVpcVMHandler) StartVM(vmReqInfo irs.VMReqInfo) (irs.VMInfo, e
 		loggingError(callLogInfo, newErr)
 		return irs.VMInfo{}, newErr
 	}
-	// cblogger.Infof("# New VM ID : [%s]", vm.ID)
 
 	// Because there are some functions that use NameID, so input NameId too
 	newVMIID := irs.IID{NameId: vmReqInfo.IId.NameId, SystemId: vm.ID}
@@ -335,12 +318,6 @@ func (vmHandler *KTVpcVMHandler) StartVM(vmReqInfo irs.VMReqInfo) (irs.VMInfo, e
 				return irs.VMInfo{}, newErr
 			}
 
-			// // # Get Tier NameId
-			// var tierId string
-			// for key, _ := range vmResult.Addresses {
-			// 	tierId = key
-			// }
-
 			vpcHandler := KTVpcVPCHandler{
 				RegionInfo:    vmHandler.RegionInfo,
 				NetworkClient: vmHandler.NetworkClient, // Required!!
@@ -394,9 +371,24 @@ func (vmHandler *KTVpcVMHandler) StartVM(vmReqInfo irs.VMReqInfo) (irs.VMInfo, e
 		}
 
 		// Register SecurityGroupInfo (SG IDs + PublicIP mapping) to DB
-		if _, regErr := sim.RegisterSecurityGroup(vm.ID, "KTVPC", keyValueList); regErr != nil {
-			cblogger.Error(regErr)
-			return irs.VMInfo{}, regErr
+		// library mode (SpiderLib): a VM without SGs and Public IP has no mapping to keep
+		if vmReqInfo.SkipDefaultUserSetup && len(keyValueList) == 0 {
+			cblogger.Info("# No SG/PublicIP mapping to register (SkipDefaultUserSetup)")
+		} else if _, regErr := sim.RegisterSecurityGroup(vm.ID, "KTVPC", keyValueList); regErr != nil {
+			// no local store (SpiderLib library mode, VM created without SGs and Public IP): nothing to keep
+			if !errors.Is(regErr, ktstore.ErrStoreNotRegistered) {
+				cblogger.Error(regErr)
+				return irs.VMInfo{}, regErr
+			}
+		}
+
+		// Attach the requested data disks (KT cannot attach them at creation time)
+		if len(vmReqInfo.DataDiskIIDs) > 0 {
+			if attachErr := vmHandler.attachDataDisksOnStart(irs.IID{NameId: vmReqInfo.IId.NameId, SystemId: vm.ID}, vmReqInfo.DataDiskIIDs); attachErr != nil {
+				cblogger.Error(attachErr.Error())
+				loggingError(callLogInfo, attachErr)
+				return irs.VMInfo{}, attachErr
+			}
 		}
 
 		// Get vm info
@@ -415,7 +407,6 @@ func (vmHandler *KTVpcVMHandler) StartVM(vmReqInfo irs.VMReqInfo) (irs.VMInfo, e
 			loggingError(callLogInfo, newErr)
 			return irs.VMInfo{}, newErr
 		}
-		// vmInfo.SecurityGroupIIds = sgIIDs
 		return vmInfo, nil
 	}
 
@@ -742,6 +733,17 @@ func (vmHandler *KTVpcVMHandler) TerminateVM(vmIID irs.IID) (irs.VMStatus, error
 		}
 	}
 
+	// Detach the data disks first: when KT deletes (soft-deletes) a VM with data disks attached,
+	// the volumes stay 'in-use' with a stale attachment and cannot be deleted for a while.
+	// The disks are kept (only detached), like the other CSPs.
+	if len(vm.DataDiskIIDs) > 0 {
+		if detachErr := vmHandler.detachDataDisks(vm.IId, vm.DataDiskIIDs); detachErr != nil {
+			cblogger.Error(detachErr.Error())
+			loggingError(callLogInfo, detachErr)
+			return irs.Failed, detachErr
+		}
+	}
+
 	// Terminate VM
 	start := call.Start()
 	err = servers.Delete(vmHandler.VMClient, vm.IId.SystemId).ExtractErr()
@@ -757,7 +759,6 @@ func (vmHandler *KTVpcVMHandler) TerminateVM(vmIID irs.IID) (irs.VMStatus, error
 	if unRegErr != nil {
 		cblogger.Debug(unRegErr.Error())
 		loggingError(callLogInfo, unRegErr)
-		// return irs.Failed, unRegErr
 	}
 
 	// Return of the progress status (KT VPC is not provided with information about in progress)
@@ -784,7 +785,6 @@ func (vmHandler *KTVpcVMHandler) GetVMStatus(vmIID irs.IID) (irs.VMStatus, error
 	}
 	loggingInfo(callLogInfo, start)
 
-	// cblogger.Infof("# vmResult.Status of KT Cloud VPC : [%s]", vmResult.Status)
 	vmStatus := getVmStatus(vmResult.Status)
 	return vmStatus, nil
 }
@@ -1155,8 +1155,6 @@ func getVmStatus(vmStatus string) irs.VMStatus {
 
 func (vmHandler *KTVpcVMHandler) mappingVMInfo(vm servers.Server) (irs.VMInfo, error) {
 	cblogger.Info("KT Cloud VPC Driver: called mappingVMInfo()")
-	// cblogger.Info("\n# VM from KT Cloud VPC :")
-	// spew.Dump(vm)
 
 	convertedTime, err := convertTimeToKTC(vm.Created)
 	if err != nil {
@@ -1178,18 +1176,16 @@ func (vmHandler *KTVpcVMHandler) mappingVMInfo(vm servers.Server) (irs.VMInfo, e
 			SystemId: vm.KeyName,
 		},
 		VMUserId: LnxUserName,
-		// VMUserPasswd:      "N/A",
 
 		KeyValueList: irs.StructToKeyValueList(vm),
 	}
 	vmInfo.StartTime = convertedTime
-	vmInfo.VMSpecName = vm.Flavor["original_name"].(string)
+	vmInfo.VMSpecName, _ = vm.Flavor["original_name"].(string) // no panic on a minimal flavor object
 
 	// Get SecurityGroupInfo from DB
 	sgInfo, getSGErr := sim.GetSecurityGroup(vm.ID)
 	if getSGErr != nil {
 		cblogger.Debug(getSGErr)
-		// return irs.VMInfo{}, getSGErr
 	}
 	if sgInfo != nil && countSgKvList(*sgInfo) > 0 {
 		// Since S/G is managed as a file, the systemID is the same as the name ID.
@@ -1302,9 +1298,6 @@ func (vmHandler *KTVpcVMHandler) mappingVMInfo(vm servers.Server) (irs.VMInfo, e
 			netInfo = &NetworkInfo{PublicIP: ip, PublicIPID: id}
 		}
 	}
-	// cblogger.Info("\n\n### netInfo : ")
-	// spew.Dump(netInfo)
-	// cblogger.Info("\n")
 
 	if (netInfo != nil) && !strings.EqualFold(netInfo.PublicIP, "") {
 		vmInfo.PublicIP = netInfo.PublicIP
@@ -1314,14 +1307,6 @@ func (vmHandler *KTVpcVMHandler) mappingVMInfo(vm servers.Server) (irs.VMInfo, e
 		RegionInfo:    vmHandler.RegionInfo,
 		NetworkClient: vmHandler.NetworkClient, // Required!!
 	}
-	// OsNetId, getError := vpcHandler.getOsNetworkIdWithTierId(netInfo.VpcID, netInfo.SubnetID)
-	// if getError != nil {
-	// 	newErr := fmt.Errorf("Failed to Get the OsNetwork ID of the Tier : [%v]", getError)
-	// 	cblogger.Error(newErr.Error())
-	// 	return irs.VMInfo{}, newErr
-	// } else {
-	// 	cblogger.Infof("# OsNetwork ID : %s", OsNetId)
-	// }
 
 	// Find the correct KT tier by name.
 	// vm.Addresses map key = tier name (e.g. "spider-watch") — this is set above and matches
@@ -1388,7 +1373,6 @@ func (vmHandler *KTVpcVMHandler) mappingVMInfo(vm servers.Server) (irs.VMInfo, e
 			if err != nil {
 				newErr := fmt.Errorf("Failed to Check Whether the Image is Public Image : [%v]", err)
 				cblogger.Error(newErr.Error())
-				// return irs.VMInfo{}, newErr // Caution!!
 			}
 			if isPublicImage {
 				vmInfo.ImageType = irs.PublicImage
@@ -1412,15 +1396,14 @@ func (vmHandler *KTVpcVMHandler) mappingVMInfo(vm servers.Server) (irs.VMInfo, e
 			vmInfo.Platform = irs.LINUX_UNIX
 			vmInfo.VMUserId = LnxUserName
 			vmInfo.RootDeviceName = "/dev/xvda"
-			// vmInfo.VMUserPasswd		= "N/A"
 			if (netInfo != nil) && !strings.EqualFold(netInfo.PublicIP, "") {
 				vmInfo.SSHAccessPoint = netInfo.PublicIP + ":22"
 			}
 		}
 	}
 
-	float64Vcpus := vm.Flavor["vcpus"].(float64)
-	float64Ram := vm.Flavor["ram"].(float64)
+	float64Vcpus, _ := vm.Flavor["vcpus"].(float64) // no panic on a minimal flavor object
+	float64Ram, _ := vm.Flavor["ram"].(float64)
 
 	var vCPU string
 	var vRAM string
@@ -1469,7 +1452,6 @@ func (vmHandler *KTVpcVMHandler) waitToGetVMInfo(vmIID irs.IID) (irs.VMStatus, e
 			cblogger.Error(errStatus.Error())
 			return irs.VMStatus("Failed. "), errors.New("Failed to Get the VM Status.")
 		} else {
-			// cblogger.Infof("Succeeded in Getting the VM Status of [%s] : [%s]", vmIID.SystemId, curStatus)
 			cblogger.Info("===> VM Status : ", curStatus)
 		}
 
@@ -1595,20 +1577,10 @@ func (vmHandler *KTVpcVMHandler) listPortForwarding() ([]portforward.PortForward
 		newErr := fmt.Errorf("Failed to Get Any Port Forwarding Info.")
 		cblogger.Debug("No Port Forwarding found : %v", newErr)
 		return nil, nil
-		// return nil, newErr
 	}
 
 	return pfRuls, nil
 }
-
-/*
-type NetworkInfo struct {
-	VpcID  			string
-	SubnetID		string
-	PublicIP 		string
-	PublicIPID		string
-}
-*/
 
 // storedPublicIP returns the PublicIP/PublicIPID persisted at StartVM (see RegisterSecurityGroup).
 func storedPublicIP(vmID string) (string, string) {
@@ -1651,13 +1623,11 @@ func (vmHandler *KTVpcVMHandler) getNetIDsWithPrivateIP(privateIpAddr string) (*
 		newErr := fmt.Errorf("Failed to Find Any PortForwarding Rule : [%v]", err)
 		cblogger.Debug(newErr.Error())
 		return nil, nil
-		// return nil, newErr
 	}
 
 	netInfo := NetworkInfo{}
 	for _, rule := range pfRuleList {
 		if strings.EqualFold(rule.MappedIP, privateIpAddr) {
-			// cblogger.Infof("\n# PortForwardingName : [%s]", rule.PortForwardingName)
 			netInfo.PublicIP = rule.PublicIP
 			netInfo.PublicIPID = rule.PublicIPID
 			break
@@ -1667,7 +1637,6 @@ func (vmHandler *KTVpcVMHandler) getNetIDsWithPrivateIP(privateIpAddr string) (*
 	if strings.EqualFold(netInfo.PublicIP, "") {
 		newErr := fmt.Errorf("Failed to Find any PublicIP Address with the Private IP!!")
 		cblogger.Debug(newErr.Error())
-		// return nil, newErr
 	}
 
 	return &netInfo, nil
@@ -1695,7 +1664,6 @@ func (vmHandler *KTVpcVMHandler) getPortForwardingIDs(privateIpAddr string) ([]s
 		newErr := fmt.Errorf("Failed to Find Any PortForwarding Rule : [%v]", err)
 		cblogger.Debug(newErr.Error())
 		return nil, nil
-		// return nil, newErr
 	}
 
 	var portForwardingIds []string
@@ -1768,8 +1736,6 @@ func (vmHandler *KTVpcVMHandler) removeFirewallRules(ip string) (bool, error) {
 		cblogger.Debug(newErr.Error())
 		return true, nil // Not false, newErr
 	}
-	// cblogger.Infof("/n＃ fwRuleList :")
-	// spew.Dump(fwRuleList)
 
 	policyIDs, err := vmHandler.findFirewallPolicyIDsByIP(fwRuleList, ip)
 	if err != nil {
@@ -1782,7 +1748,6 @@ func (vmHandler *KTVpcVMHandler) removeFirewallRules(ip string) (bool, error) {
 		cblogger.Error(newErr.Error())
 		return false, newErr
 	}
-	// fmt.Printf("PolicyIDs for IP %s: %v\n", publicIp, policyIDs)
 
 	// Deletes all firewall rules matching the given policyIDs.
 	for _, policyID := range policyIDs {
@@ -2031,7 +1996,6 @@ func (vmHandler *KTVpcVMHandler) listKtVM() ([]servers.Server, error) {
 		loggingError(callLogInfo, err)
 		return nil, err
 	}
-	// spew.Dump(vmList)
 	return vmList, nil
 }
 
@@ -2055,7 +2019,6 @@ func (vmHandler *KTVpcVMHandler) getKtVMInfo(vmId string) (servers.Server, error
 	}
 	loggingInfo(callLogInfo, start)
 
-	// spew.Dump(*vmResult)
 	return *vmResult, nil
 }
 
@@ -2270,7 +2233,6 @@ func (vmHandler *KTVpcVMHandler) createLinuxInitUserData(keyPairId string) (*str
 	// Set Linux cloud-init script
 	cmdString = strings.ReplaceAll(cmdString, "{{username}}", LnxUserName)
 	cmdString = strings.ReplaceAll(cmdString, "{{public_key}}", keyValue.Value)
-	// cblogger.Info("cmdString : ", cmdString)
 	return &cmdString, nil
 }
 
@@ -2289,7 +2251,6 @@ func (vmHandler *KTVpcVMHandler) createWinInitUserData(passWord string) (*string
 
 	// Set Windows cloud-init script
 	cmdString = strings.ReplaceAll(cmdString, "{{PASSWORD}}", passWord)
-	// cblogger.Info("cmdString : ", cmdString)
 	return &cmdString, nil
 }
 
@@ -2460,11 +2421,59 @@ func (vmHandler *KTVpcVMHandler) findPublicIPByID(publicIPId string) (string, er
 		cblogger.Error(newErr.Error())
 		return "", newErr
 	}
-	// cblogger.Infof("# PublicIP Address : [%s]", ipInfo.PublicIP)
 
 	if strings.EqualFold(ipInfo.PublicIP, "") {
 		return "", fmt.Errorf("No Public IP found with the ID: %s", publicIPId)
 	} else {
 		return ipInfo.PublicIP, nil
 	}
+}
+
+// detachDataDisks detaches the given data disks from the VM and waits for each to become 'Available',
+// so that the VM is deleted without attached data disks. The disks themselves are not deleted.
+func (vmHandler *KTVpcVMHandler) detachDataDisks(vmIID irs.IID, dataDisks []irs.IID) error {
+	diskHandler := KTVpcDiskHandler{RegionInfo: vmHandler.RegionInfo, VMClient: vmHandler.VMClient, VolumeClient: vmHandler.VolumeClient}
+	for _, disk := range dataDisks {
+		if disk.SystemId == "" {
+			continue
+		}
+		cblogger.Infof("Detaching the data disk [%s] before terminating the VM [%s]", disk.SystemId, vmIID.SystemId)
+		if _, err := diskHandler.DetachDisk(disk, vmIID); err != nil {
+			return fmt.Errorf("failed to detach the data disk [%s] before terminating the VM [%s] : %w", disk.SystemId, vmIID.SystemId, err)
+		}
+		detached := false
+		for i := 0; i < 60; i++ {
+			status, err := diskHandler.getDiskStatus(disk)
+			if err == nil && status == irs.DiskAvailable {
+				detached = true
+				break
+			}
+			time.Sleep(2 * time.Second)
+		}
+		if !detached {
+			return fmt.Errorf("the data disk [%s] did not become 'Available' after detaching it from the VM [%s]", disk.SystemId, vmIID.SystemId)
+		}
+	}
+	return nil
+}
+
+// attachDataDisksOnStart attaches the data disks requested in StartVM (VMReqInfo.DataDiskIIDs) to the new VM,
+// which KT cannot attach at creation time. On failure the new VM is terminated (its data disks are detached
+// first by TerminateVM, so the disks themselves are kept) and the error is returned.
+func (vmHandler *KTVpcVMHandler) attachDataDisksOnStart(vmIID irs.IID, dataDisks []irs.IID) error {
+	diskHandler := KTVpcDiskHandler{RegionInfo: vmHandler.RegionInfo, VMClient: vmHandler.VMClient, VolumeClient: vmHandler.VolumeClient}
+	for _, disk := range dataDisks {
+		if disk.SystemId == "" {
+			continue
+		}
+		cblogger.Infof("Attaching the data disk [%s] to the new VM [%s]", disk.SystemId, vmIID.SystemId)
+		if _, err := diskHandler.AttachDisk(disk, vmIID); err != nil {
+			attachErr := fmt.Errorf("failed to attach the data disk [%s] to the new VM [%s] : %w", disk.SystemId, vmIID.SystemId, err)
+			if _, termErr := vmHandler.TerminateVM(vmIID); termErr != nil {
+				attachErr = fmt.Errorf("%v; cleanup of the new VM also failed (VM may remain): %v", attachErr, termErr)
+			}
+			return attachErr
+		}
+	}
+	return nil
 }

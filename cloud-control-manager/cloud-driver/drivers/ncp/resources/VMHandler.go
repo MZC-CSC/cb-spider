@@ -79,7 +79,6 @@ func (vmHandler *NcpVpcVMHandler) StartVM(vmReqInfo irs.VMReqInfo) (irs.VMInfo, 
 
 	var securityGroupIds []*string
 	for _, sgID := range vmReqInfo.SecurityGroupIIDs {
-		// cblogger.Infof("Security Group IID : [%s]", sgID)
 		securityGroupIds = append(securityGroupIds, ncloud.String(sgID.SystemId))
 	}
 
@@ -97,7 +96,25 @@ func (vmHandler *NcpVpcVMHandler) StartVM(vmReqInfo irs.VMReqInfo) (irs.VMInfo, 
 		publicImageId = vmReqInfo.ImageIID.SystemId
 		publicImageSpecId = vmReqInfo.VMSpecName
 
-		if vmReqInfo.WindowsType {
+		if vmReqInfo.SkipDefaultUserSetup {
+			// No CB-Spider script (no cb-user template, no Windows password script): the VM keeps the
+			// image's native account; the login key is set natively (LoginKeyName). The user's
+			// UserData, if any, is registered as-is as an NCP init script.
+			if vmReqInfo.UserData != "" {
+				osType := LnxTypeOs
+				if vmReqInfo.WindowsType {
+					osType = WinTypeOS
+				}
+				var createErr error
+				initScriptNo, createErr = vmHandler.createRawInitScript(vmReqInfo.UserData, osType)
+				if createErr != nil {
+					newErr := fmt.Errorf("Failed to Create the Init Script with the UserData : [%v]", createErr)
+					cblogger.Error(newErr.Error())
+					LoggingError(callLogInfo, newErr)
+					return irs.VMInfo{}, newErr
+				}
+			}
+		} else if vmReqInfo.WindowsType {
 			var createErr error
 			initScriptNo, createErr = vmHandler.createWinInitScript(vmReqInfo.VMUserPasswd)
 			if createErr != nil {
@@ -129,9 +146,6 @@ func (vmHandler *NcpVpcVMHandler) StartVM(vmReqInfo irs.VMReqInfo) (irs.VMInfo, 
 		instanceReq = vserver.CreateServerInstancesRequest{
 			RegionCode: ncloud.String(vmHandler.RegionInfo.Region),
 			ServerName: ncloud.String(instanceName),
-			// MemberServerImageInstanceNo:	ncloud.String(myImageId),
-			// ServerImageProductCode: 		ncloud.String(publicImageId), // In case using New publicImageId(from New API). Use 'ServerImageNo' parameter!!
-			// ServerProductCode:      		ncloud.String(serverProductCode), // In case using New vmSpecId(from New API). Use 'ServerSpecCode' parameter!!
 			LoginKeyName: ncloud.String(keyPairId),
 			VpcNo:        ncloud.String(vpcId),
 			SubnetNo:     ncloud.String(subnetId), // Applied for Zone-based control!!
@@ -172,7 +186,25 @@ func (vmHandler *NcpVpcVMHandler) StartVM(vmReqInfo irs.VMReqInfo) (irs.VMInfo, 
 			RegionInfo: vmHandler.RegionInfo,
 			VMClient:   vmHandler.VMClient,
 		}
-		if vmReqInfo.WindowsType {
+		if vmReqInfo.SkipDefaultUserSetup {
+			// No CB-Spider script (no cb-user template, no Windows password script): the VM keeps the
+			// image's native account; the login key is set natively (LoginKeyName). The user's
+			// UserData, if any, is registered as-is as an NCP init script.
+			if vmReqInfo.UserData != "" {
+				osType := LnxTypeOs
+				if vmReqInfo.WindowsType {
+					osType = WinTypeOS
+				}
+				var createErr error
+				initScriptNo, createErr = vmHandler.createRawInitScript(vmReqInfo.UserData, osType)
+				if createErr != nil {
+					newErr := fmt.Errorf("Failed to Create the Init Script with the UserData : [%v]", createErr)
+					cblogger.Error(newErr.Error())
+					LoggingError(callLogInfo, newErr)
+					return irs.VMInfo{}, newErr
+				}
+			}
+		} else if vmReqInfo.WindowsType {
 			var createErr error
 			initScriptNo, createErr = vmHandler.createWinInitScript(vmReqInfo.VMUserPasswd)
 			if createErr != nil {
@@ -234,8 +266,6 @@ func (vmHandler *NcpVpcVMHandler) StartVM(vmReqInfo irs.VMReqInfo) (irs.VMInfo, 
 			}
 		}
 	}
-	// cblogger.Info("# instanceReq")
-	// spew.Dump(instanceReq)
 
 	callLogStart := call.Start()
 	cblogger.Info("# Start to Create NCP VPC VM Instance!!")
@@ -287,15 +317,15 @@ func (vmHandler *NcpVpcVMHandler) StartVM(vmReqInfo irs.VMReqInfo) (irs.VMInfo, 
 	// matters for storage operations: SuspendVM (and TerminateVM through it) waits itself, and
 	// AttachDisk / SnapshotVM wait at their entry before touching the root disk.
 	// Removing it cuts NCP StartVM from ~250s to ~90s and ~70 CSP calls per VM.
-	// curStat, statErr := vmHandler.waitForDiskAttach(newVMIID) // # Waiting while Root disk is fully attached!!"
-	// if statErr != nil {
-	// 	newErr := fmt.Errorf("Failed to wait while Root disk is attaching!! : [%v]", statErr)
-	// 	cblogger.Error(newErr.Error())
-	// 	LoggingError(callLogInfo, newErr)
-	// 	return irs.VMInfo{}, newErr
-	// }
-	// cblogger.Infof("==> Root disk [%s] status : [%s]", newVMIID.SystemId, curStat)
-	// cblogger.Info("The Root disk has been fully Attached to the VM!!")
+
+	// Attach the requested data disks (NCP cannot attach them at creation time)
+	if len(vmReqInfo.DataDiskIIDs) > 0 {
+		if attachErr := vmHandler.attachDataDisksOnStart(newVMIID, vmReqInfo.DataDiskIIDs); attachErr != nil {
+			cblogger.Error(attachErr.Error())
+			LoggingError(callLogInfo, attachErr)
+			return irs.VMInfo{}, attachErr
+		}
+	}
 
 	vmInfo, error := vmHandler.GetVM(newVMIID)
 	if error != nil {
@@ -580,79 +610,49 @@ func (vmHandler *NcpVpcVMHandler) TerminateVM(vmIID irs.IID) (irs.VMStatus, erro
 		newErr := fmt.Errorf("Invalid VM SystemId required")
 		cblogger.Error(newErr.Error())
 		LoggingError(callLogInfo, newErr)
-		return irs.VMStatus("Failed"), newErr
+		return irs.Failed, newErr
 	}
 
 	vmStatus, err := vmHandler.GetVMStatus(vmIID)
 	if err != nil {
 		newErr := fmt.Errorf("Failed to Get the VM Status with the VM ID : [%s], [%v]", vmIID.SystemId, err)
 		cblogger.Error(newErr.Error())
-		return irs.VMStatus("Failed"), newErr
+		return irs.Failed, newErr
 	} else {
 		cblogger.Infof("Succeed in Getting the VM Status of [%s] : [%s]", vmIID.SystemId, vmStatus)
 	}
 
-	vmInfo, error := vmHandler.GetVM(vmIID)
-	if error != nil {
-		LoggingError(callLogInfo, error)
-		cblogger.Error(error.Error())
-		return irs.VMStatus("Failed to get the VM info"), err
+	vmInfo, getErr := vmHandler.GetVM(vmIID)
+	if getErr != nil {
+		newErr := fmt.Errorf("failed to get the VM info with the VM ID : [%s], [%v]", vmIID.SystemId, getErr)
+		cblogger.Error(newErr.Error())
+		LoggingError(callLogInfo, newErr)
+		return irs.Failed, newErr
 	}
 
-	serverInstanceNos := []*string{ncloud.String(vmIID.SystemId)}
-	switch string(vmStatus) {
-	case "Suspended":
+	if vmStatus != irs.Running && vmStatus != irs.Suspended {
+		newErr := fmt.Errorf("the VM status is '%s', not 'Running' or 'Suspended', so it cannot be terminated; run or suspend the VM before terminating", vmStatus)
+		cblogger.Error(newErr.Error())
+		return irs.Failed, newErr
+	}
+
+	// NCP refuses to terminate a server that still has added storage
+	// (1101040 "Please return the added storage and try again"), so detach the data disks first.
+	// The disks are kept (only detached), like the other CSPs.
+	if len(vmInfo.DataDiskIIDs) > 0 {
+		if err := vmHandler.detachDataDisks(vmIID, vmInfo.DataDiskIIDs); err != nil {
+			cblogger.Error(err.Error())
+			LoggingError(callLogInfo, err)
+			return irs.Failed, err
+		}
+	}
+
+	switch vmStatus {
+	case irs.Suspended:
 		cblogger.Info("VM Status : 'Suspended'. so it Can be Terminated!!")
 
-		retryCount := 0
-		timeout := 7 * time.Second
-		req := vserver.TerminateServerInstancesRequest{
-			RegionCode:           ncloud.String(vmHandler.RegionInfo.Region), // $$$ Caution!!
-			ServerInstanceNoList: serverInstanceNos,
-		}
-		start := call.Start()
-		runResult, err := vmHandler.VMClient.V2Api.TerminateServerInstances(&req)
-		if err != nil {
-			cblogger.Infof("Return message : [%v]", err.Error())
-
-			if strings.Contains(err.Error(), "The storage allocated to the server is being manipulated.") || strings.Contains(err.Error(), "The storage assigned to the server is in operation.") {
-				retryCount++
-				if retryCount >= 6 {
-					_, err := vmHandler.VMClient.V2Api.TerminateServerInstances(&req)
-					if err != nil {
-						cblogger.Error(err.Error())
-						LoggingError(callLogInfo, err)
-						return irs.VMStatus("Suspending"), err
-					}
-				}
-				time.Sleep(timeout)
-			}
-
-			newErr := fmt.Errorf("Failed to Terminate the VM instance on NCP VPC. : [%v]", err)
-			cblogger.Error(newErr.Error())
-			cblogger.Error(*runResult.ReturnMessage)
-			LoggingError(callLogInfo, newErr)
-			return irs.VMStatus("Failed to Terminate!!"), newErr
-		}
-		LoggingInfo(callLogInfo, start)
-		// cblogger.Infof("[%v]", runResult)
-
-		// If the NCP instance has a 'Public IP', delete it after termination of the instance.
-		if !strings.EqualFold(vmInfo.PublicIP, "") {
-			vmStatus, err := vmHandler.DeletePublicIP(vmInfo)
-			if err != nil {
-				cblogger.Error(err)
-				return vmStatus, err
-			}
-		}
-
-		return irs.VMStatus("Terminating"), nil
-
-	case "Running":
+	case irs.Running:
 		cblogger.Infof("VM Status : 'Running'. so it Can be Terminated AFTER SUSPENSION !!")
-		cblogger.Infof("vmID : [%s]", *serverInstanceNos[0])
-
-		cblogger.Info("Start Suspend VM !!")
 		result, err := vmHandler.SuspendVM(vmIID)
 		if err != nil {
 			cblogger.Errorf("Failed to Suspend the VM [%s] :  [%s]", vmIID.SystemId, result)
@@ -661,69 +661,57 @@ func (vmHandler *NcpVpcVMHandler) TerminateVM(vmIID irs.IID) (irs.VMStatus, erro
 			cblogger.Infof("Succeed in Suspending the VM [%s] : [%s]", vmIID.SystemId, result)
 		}
 
-		//===================================
-		// Wait for Suspending
-		//===================================
 		curStatus, statusErr := vmHandler.waitToBeSuspended(vmIID)
 		if statusErr != nil {
 			cblogger.Error(statusErr.Error())
 			LoggingError(callLogInfo, statusErr)
-			return irs.VMStatus("Failed to Terminate!!"), statusErr
+			return irs.Failed, statusErr
 		}
 		cblogger.Infof("==> VM [%s] status : [%s]", vmIID.SystemId, curStatus)
+	}
 
-		retryCount := 0
-		timeout := 7 * time.Second
-		req := vserver.TerminateServerInstancesRequest{
-			RegionCode:           ncloud.String(vmHandler.RegionInfo.Region), // $$$ Caution!!
-			ServerInstanceNoList: serverInstanceNos,
-		}
-		callLogStart := call.Start()
-		runResult, err := vmHandler.VMClient.V2Api.TerminateServerInstances(&req)
+	callLogStart := call.Start()
+	if err := vmHandler.terminateServerInstance(vmIID.SystemId); err != nil {
+		newErr := fmt.Errorf("failed to terminate the VM instance on NCP VPC : [%v]", err)
+		cblogger.Error(newErr.Error())
+		LoggingError(callLogInfo, newErr)
+		return irs.Failed, newErr
+	}
+	LoggingInfo(callLogInfo, callLogStart)
+
+	// If the NCP instance has a 'Public IP', delete it after termination of the instance.
+	if !strings.EqualFold(vmInfo.PublicIP, "") {
+		vmStatus, err := vmHandler.DeletePublicIP(vmInfo)
 		if err != nil {
-
-			if strings.Contains(err.Error(), "The storage allocated to the server is being manipulated.") || strings.Contains(err.Error(), "The storage assigned to the server is in operation.") {
-				retryCount++
-				if retryCount >= 6 {
-					_, err := vmHandler.VMClient.V2Api.TerminateServerInstances(&req)
-					if err != nil {
-						cblogger.Error(err.Error())
-						LoggingError(callLogInfo, err)
-						return irs.VMStatus("Suspending"), err
-					}
-				}
-				time.Sleep(timeout)
-			}
-
-			newErr := fmt.Errorf("Failed to Terminate the VM instance on NCP VPC. : [%v]", err)
-			cblogger.Error(newErr.Error())
-			cblogger.Error(*runResult.ReturnMessage)
-			LoggingError(callLogInfo, newErr)
-			return irs.VMStatus("Failed to Terminate!!"), newErr
+			cblogger.Error(err)
+			return vmStatus, err
 		}
-		LoggingInfo(callLogInfo, callLogStart)
-		// cblogger.Infof("[%v]", runResult)
+	}
 
-		// If the NCP instance has a 'Public IP', delete it after termination of the instance.
-		if !strings.EqualFold(vmInfo.PublicIP, "") {
-			vmStatus, err := vmHandler.DeletePublicIP(vmInfo)
-			if err != nil {
-				cblogger.Error(err)
-				return vmStatus, err
-			}
+	return irs.Terminating, nil
+}
+
+// terminateServerInstance requests the termination. While the server's storage is still being
+// changed (e.g. right after detaching data disks), NCP rejects the request, so retry it for a while.
+func (vmHandler *NcpVpcVMHandler) terminateServerInstance(serverInstanceNo string) error {
+	const maxAttempts = 10
+	const retryInterval = 7 * time.Second
+	req := vserver.TerminateServerInstancesRequest{
+		RegionCode:           ncloud.String(vmHandler.RegionInfo.Region), // $$$ Caution!!
+		ServerInstanceNoList: []*string{ncloud.String(serverInstanceNo)},
+	}
+	for attempt := 1; ; attempt++ {
+		_, err := vmHandler.VMClient.V2Api.TerminateServerInstances(&req)
+		if err == nil {
+			return nil
 		}
-
-		return irs.VMStatus("Terminating"), nil
-
-	case "Not Exist!!":
-		newErr := fmt.Errorf("The VM instance does Not Exist!!")
-		cblogger.Error(newErr.Error())
-		return irs.VMStatus("Failed to Terminate!!"), newErr
-
-	default:
-		newErr := fmt.Errorf("The VM status is not 'Running' or 'Suspended' yet. so it Can NOT be Terminated!! Run or Suspend the VM before terminating.")
-		cblogger.Error(newErr.Error())
-		return irs.VMStatus("Failed to Terminate!!"), newErr
+		storageBusy := strings.Contains(err.Error(), "The storage allocated to the server is being manipulated.") ||
+			strings.Contains(err.Error(), "The storage assigned to the server is in operation.")
+		if !storageBusy || attempt >= maxAttempts {
+			return err
+		}
+		cblogger.Infof("The storage of the server [%s] is busy (attempt %d/%d); retrying: %v", serverInstanceNo, attempt, maxAttempts, err)
+		time.Sleep(retryInterval)
 	}
 }
 
@@ -747,7 +735,6 @@ repairing
 */
 
 func convertVMStatusString(vmStatus string) (irs.VMStatus, error) {
-	// cblogger.Info("NCP VPC Cloud driver: called convertVMStatusString()!")
 
 	if strings.EqualFold(vmStatus, "") {
 		newErr := fmt.Errorf("Invalid VM Status")
@@ -786,7 +773,6 @@ func convertVMStatusString(vmStatus string) (irs.VMStatus, error) {
 		cblogger.Errorf("No mapping information found matching with the vmStatus [%s].", string(vmStatus))
 		return irs.VMStatus("Failed. "), errors.New(vmStatus + "No mapping information found matching with the vmStatus.")
 	}
-	// cblogger.Infof("VM Status Conversion Completed : [%s] ==> [%s]", vmStatus, resultStatus)
 
 	return irs.VMStatus(resultStatus), nil
 }
@@ -826,7 +812,6 @@ func (vmHandler *NcpVpcVMHandler) GetVMStatus(vmIID irs.IID) (irs.VMStatus, erro
 	}
 
 	vmStatus, statusErr := convertVMStatusString(*result.ServerInstanceList[0].ServerInstanceStatusName)
-	// cblogger.Infof("VM Status of [%s] : [%s]", vmIID.SystemId, vmStatus)
 	return vmStatus, statusErr
 }
 
@@ -911,8 +896,6 @@ func (vmHandler *NcpVpcVMHandler) ListVM() ([]*irs.VMInfo, error) {
 
 func (vmHandler *NcpVpcVMHandler) mappingVMInfo(NcpInstance *vserver.ServerInstance) (irs.VMInfo, error) {
 	cblogger.Info("NCP VPC Cloud driver: called mappingVMInfo()!")
-	// cblogger.Infof("# NcpInstance Info :")
-	// spew.Dump(NcpInstance)
 
 	var publicIp *string
 	var privateIp *string
@@ -942,11 +925,13 @@ func (vmHandler *NcpVpcVMHandler) mappingVMInfo(NcpInstance *vserver.ServerInsta
 			return irs.VMInfo{}, newErr
 		}
 		if len(result.PublicIpInstanceList) < 1 {
-			newErr := fmt.Errorf("Failed to Find Any PublicIpInstance!!")
-			cblogger.Error(newErr.Error())
-			return irs.VMInfo{}, newErr
+			// The Public IP can be released before the server drops it (e.g. during VM deletion):
+			// keep mapping the VM instead of failing the whole GetVM.
+			cblogger.Infof("No PublicIpInstance found for [%s], so the PrivateIP from it is left empty", ncloud.StringValue(publicIp))
+			privateIp = ncloud.String("")
+		} else {
+			privateIp = ncloud.String(ncloud.StringValue(result.PublicIpInstanceList[0].PrivateIp)) // absent while the IP is being disassociated
 		}
-		privateIp = result.PublicIpInstanceList[0].PrivateIp
 
 		cblogger.Infof("Finished to Get PublicIP InstanceNo")
 	} else {
@@ -1244,13 +1229,13 @@ func (vmHandler *NcpVpcVMHandler) createLinuxInitScript(imageIID irs.IID, keyPai
 	if userData != "" {
 		cmdString = userData
 	}
-	// cblogger.Info("cmdString : ", cmdString)
 
 	// Create Cloud-Init Script
 	// LnxTypeOs string = "LNX" // LNX (LINUX)
 	// WinTypeOS string = "WND" // WND (WINDOWS)
 	createInitReq := vserver.CreateInitScriptRequest{
 		RegionCode:        ncloud.String(vmHandler.RegionInfo.Region),
+		InitScriptName:    ncloud.String(newInitScriptName()),
 		InitScriptContent: ncloud.String(cmdString),
 		OsTypeCode:        ncloud.String(LnxTypeOs),
 	}
@@ -1267,6 +1252,24 @@ func (vmHandler *NcpVpcVMHandler) createLinuxInitScript(imageIID irs.IID, keyPai
 		return nil, newErr
 	} else {
 		cblogger.Info("Succeeded in Creating Linux type Cloud-Init Script!!")
+	}
+	return result.InitScriptList[0].InitScriptNo, nil
+}
+
+// createRawInitScript registers content as-is as an NCP init script (used with SkipDefaultUserSetup).
+func (vmHandler *NcpVpcVMHandler) createRawInitScript(content string, osTypeCode string) (*string, error) {
+	cblogger.Info("NCP VPC Cloud driver: called createRawInitScript()!!")
+	createInitReq := vserver.CreateInitScriptRequest{
+		RegionCode:        ncloud.String(vmHandler.RegionInfo.Region),
+		InitScriptContent: ncloud.String(content),
+		OsTypeCode:        ncloud.String(osTypeCode),
+	}
+	result, err := vmHandler.VMClient.V2Api.CreateInitScript(&createInitReq)
+	if err != nil {
+		return nil, fmt.Errorf("Failed to Create the Init Script : [%v]", err)
+	}
+	if len(result.InitScriptList) < 1 {
+		return nil, fmt.Errorf("Failed to Create any Init Script!!")
 	}
 	return result.InitScriptList[0].InitScriptNo, nil
 }
@@ -1296,13 +1299,13 @@ func (vmHandler *NcpVpcVMHandler) createWinInitScript(passWord string) (*string,
 
 	// Set cloud-init script
 	cmdString = strings.ReplaceAll(cmdString, "{{PASSWORD}}", passWord)
-	// cblogger.Info("cmdString : ", cmdString)
 
 	// Create Cloud-Init Script
 	// LnxTypeOs string = "LNX" // LNX (LINUX)
 	// WinTypeOS string = "WND" // WND (WINDOWS)
 	createInitReq := vserver.CreateInitScriptRequest{
 		RegionCode:        ncloud.String(vmHandler.RegionInfo.Region),
+		InitScriptName:    ncloud.String(newInitScriptName()),
 		InitScriptContent: ncloud.String(cmdString),
 		OsTypeCode:        ncloud.String(WinTypeOS),
 	}
@@ -1324,6 +1327,9 @@ func (vmHandler *NcpVpcVMHandler) createWinInitScript(passWord string) (*string,
 
 func (vmHandler *NcpVpcVMHandler) deleteInitScript(initScriptNum *string) (*string, error) {
 	cblogger.Info("NCP VPC Cloud driver: called deleteInitScript()!!")
+	if initScriptNum == nil { // no init script was created (only with SkipDefaultUserSetup and no UserData)
+		return ncloud.String("no init script"), nil
+	}
 
 	// Delete Cloud-Init Script with the No.
 	InitScriptNums := []*string{initScriptNum}
@@ -1768,4 +1774,43 @@ func ncpRootDiskType(volumeType *vserver.CommonCode, detailType *vserver.CommonC
 		return "SSD"
 	}
 	return "HDD"
+}
+
+// detachDataDisks detaches the given data disks (added block storages) from the VM and waits for each
+// to be detached, so that the VM can be terminated. The disks themselves are not deleted.
+func (vmHandler *NcpVpcVMHandler) detachDataDisks(vmIID irs.IID, dataDisks []irs.IID) error {
+	diskHandler := NcpVpcDiskHandler{RegionInfo: vmHandler.RegionInfo, VMClient: vmHandler.VMClient}
+	for _, disk := range dataDisks {
+		if disk.SystemId == "" {
+			continue
+		}
+		cblogger.Infof("Detaching the data disk [%s] before terminating the VM [%s]", disk.SystemId, vmIID.SystemId)
+		if _, err := diskHandler.DetachDisk(disk, vmIID); err != nil {
+			return fmt.Errorf("failed to detach the data disk [%s] before terminating the VM [%s] : %w", disk.SystemId, vmIID.SystemId, err)
+		}
+	}
+	return nil
+}
+
+
+// attachDataDisksOnStart attaches the data disks requested in StartVM (VMReqInfo.DataDiskIIDs) to the new VM,
+// which NCP cannot attach at creation time.
+// AttachDisk waits until the new VM's root disk leaves 'optimizing' (about 2~3 min right after creation). On failure the new VM is terminated (its data disks are detached
+// first by TerminateVM, so the disks themselves are kept) and the error is returned.
+func (vmHandler *NcpVpcVMHandler) attachDataDisksOnStart(vmIID irs.IID, dataDisks []irs.IID) error {
+	diskHandler := NcpVpcDiskHandler{RegionInfo: vmHandler.RegionInfo, VMClient: vmHandler.VMClient}
+	for _, disk := range dataDisks {
+		if disk.SystemId == "" {
+			continue
+		}
+		cblogger.Infof("Attaching the data disk [%s] to the new VM [%s]", disk.SystemId, vmIID.SystemId)
+		if _, err := diskHandler.AttachDisk(disk, vmIID); err != nil {
+			attachErr := fmt.Errorf("failed to attach the data disk [%s] to the new VM [%s] : %w", disk.SystemId, vmIID.SystemId, err)
+			if _, termErr := vmHandler.TerminateVM(vmIID); termErr != nil {
+				attachErr = fmt.Errorf("%v; cleanup of the new VM also failed (VM may remain): %v", attachErr, termErr)
+			}
+			return attachErr
+		}
+	}
+	return nil
 }

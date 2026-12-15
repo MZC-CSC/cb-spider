@@ -34,7 +34,7 @@ func (keyPairHandler *GCPKeyPairHandler) CreateKey(keyPairReqInfo irs.KeyPairReq
 		return irs.KeyPairInfo{}, err
 	}
 
-	//중복 체크
+	// Check for a duplicate
 	keyValue, err := keypair.GetKey(CBKeyPairProvider, hashString, keyPairName)
 	cblogger.Debug(keyValue)
 	if err != nil {
@@ -51,32 +51,6 @@ func (keyPairHandler *GCPKeyPairHandler) CreateKey(keyPairReqInfo irs.KeyPairReq
 		return irs.KeyPairInfo{}, createErr
 	}
 
-	/*
-		//20211209 공통 모듈 기반으로 변경(공개키는 저장되지 않음)
-		privateKeyBytes, publicKeyBytes, err := keypair.GenKeyPair()
-		publicKeyString := string(publicKeyBytes)
-		publicKeyString = strings.TrimSpace(publicKeyString) + " " + "cb-user"
-		// projectId 대신에 cb-user 고정
-		fmt.Println("publicKeyString : ", publicKeyString)
-		if err != nil {
-			cblogger.Error(err)
-			return irs.KeyPairInfo{}, err
-		}
-
-		// 파일에 private Key를 쓴다
-		err = keypair.SaveKey(privateKeyBytes, savePrivateFileTo)
-		if err != nil {
-			cblogger.Error(err)
-			return irs.KeyPairInfo{}, err
-		}
-
-		// 파일에 public Key를 쓴다
-		err = keypair.SaveKey([]byte(publicKeyString), savePublicFileTo)
-		if err != nil {
-			cblogger.Error(err)
-			return irs.KeyPairInfo{}, err
-		}
-	*/
 
 	privateKeyBytes, publicKeyBytes, err := keypair.GenKeyPair()
 	if err != nil {
@@ -92,14 +66,6 @@ func (keyPairHandler *GCPKeyPairHandler) CreateKey(keyPairReqInfo irs.KeyPairReq
 
 	publicKeyString := string(publicKeyBytes)
 	publicKeyString = strings.TrimSpace(publicKeyString) + " " + "cb-user"
-	// keyPairInfo := irs.KeyPairInfo{
-	// 	IId: irs.IID{
-	// 		NameId:   keyPairName,
-	// 		SystemId: keyPairName,
-	// 	},
-	// 	PublicKey:  publicKeyString,
-	// 	PrivateKey: string(privateKeyBytes),
-	// }
 
 	keyPairInfo, err := keyPairHandler.GetKey(irs.IID{SystemId: keyPairName})
 	if err != nil {
@@ -142,7 +108,7 @@ func (keyPairHandler *GCPKeyPairHandler) ListKey() ([]*irs.KeyPairInfo, error) {
 func (keyPairHandler *GCPKeyPairHandler) GetKey(keyIID irs.IID) (irs.KeyPairInfo, error) {
 	cblogger.Infof("keyPairName : [%s]", keyIID.SystemId)
 	keyPairName := strings.ToLower(keyIID.SystemId)
-	cblogger.Infof("Replace keyPairName with lowercase: [%s]", keyPairName)
+	cblogger.Debugf("Replace keyPairName with lowercase: [%s]", keyPairName)
 
 	hashString, err := CreateHashString(keyPairHandler.CredentialInfo)
 	if err != nil {
@@ -181,7 +147,7 @@ func (keyPairHandler *GCPKeyPairHandler) DeleteKey(keyIID irs.IID) (bool, error)
 		return false, err
 	}
 
-	//키 페어 존재 여부 체크
+	// Check that the key pair exists
 	if _, err := keyPairHandler.GetKey(keyIID); err != nil {
 		cblogger.Error(err)
 		return false, errors.New("Not Found : [" + keyIID.SystemId + "] KeyPair Not Found.")

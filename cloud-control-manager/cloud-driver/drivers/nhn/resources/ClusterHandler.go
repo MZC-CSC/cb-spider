@@ -10,7 +10,9 @@ package resources
 import (
 	"errors"
 	"fmt"
+	"regexp"
 	"runtime/debug"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -34,12 +36,16 @@ import (
 )
 
 const (
-	clusterTemplateId               = "iaas_console"
-	createTimeout                   = 60
-	secgroupPostfix                 = "secgroup_kube_minion"
-	masterNodeGroup                 = "default-master"
-	publicNetworkSubnet             = "Public Network Subnet"
-	defaultContainerImageNamePrefix = "Ubuntu Server 22"
+	clusterTemplateId   = "iaas_console"
+	createTimeout       = 60
+	secgroupPostfix     = "secgroup_kube_minion"
+	masterNodeGroup     = "default-master"
+	publicNetworkSubnet = "Public Network Subnet"
+	// Preferred name prefix of the default container image used when NodeGroup's ImageIID is "" or "default".
+	defaultContainerImageNamePrefix = "Ubuntu Server 24"
+	// Fallback image family: if no image matches the preferred prefix,
+	// the newest container image of this family is used.
+	defaultContainerImageFamilyPrefix = "Ubuntu Server"
 
 	clusterLabelsAvailabilityZone          = "availability_zone"
 	clusterLabelsCertManagerApi            = "cert_manager_api"
@@ -209,6 +215,9 @@ func (nch *NhnCloudClusterHandler) ListCluster() ([]*irs.ClusterInfo, error) {
 	//
 	var clusterInfoList []*irs.ClusterInfo
 	for _, cluster := range clusterList {
+		if strings.EqualFold(cluster.Status, clusterStatusDeleteComplete) {
+			continue // already deleted
+		}
 		clusterInfo, err := nch.getClusterInfo(cluster.UUID)
 		if err != nil {
 			listErr = fmt.Errorf("Failed to List Cluster: %v", err)
@@ -252,6 +261,12 @@ func (nch *NhnCloudClusterHandler) GetCluster(clusterIID irs.IID) (irs.ClusterIn
 	cluster, err := nhnGetRawCluster(nch.ClusterClient, clusterIID)
 	if err != nil {
 		getErr = fmt.Errorf("Failed to Get Cluster: %v", err)
+		return emptyClusterInfo, getErr
+	}
+	// A deleted cluster can still be returned with the status DELETE_COMPLETE.
+	// Report it as not found, so that DeleteCluster's wait ends.
+	if strings.EqualFold(cluster.Status, clusterStatusDeleteComplete) {
+		getErr = fmt.Errorf("cluster %s not found (status: %s)", cluster.UUID, cluster.Status)
 		return emptyClusterInfo, getErr
 	}
 
@@ -318,11 +333,11 @@ func (nch *NhnCloudClusterHandler) DeleteCluster(clusterIID irs.IID) (bool, erro
 	return true, nil
 }
 
-// 업그레이드 순서
-// default-master 노드 그룹을 업그레이드한다.
-// default-master 업그레이드가 완료되면, worker 노드들을 업그레이드 한다.
-// default-master 업그레이드가 완료되기 전에는 worker 노드를 업그레이드 할 수 없다.
-// default-master 업그레이드가 완료된 후에 (10분? 정도 소요됨) worker 노드를 업그레이드해야 한다.
+// Upgrade order:
+// 1. Upgrade the default-master node group.
+// 2. Then upgrade the worker nodes.
+// Workers cannot be upgraded before the default-master upgrade completes
+// (it takes about 10 minutes).
 func (nch *NhnCloudClusterHandler) UpgradeCluster(clusterIID irs.IID, newVersion string) (irs.ClusterInfo, error) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -706,6 +721,14 @@ func (nch *NhnCloudClusterHandler) getClusterInfoWithoutNodeGroupList(clusterId 
 		return nil, "", err
 	}
 
+	// While the cluster is being deleted, its security group, kubeconfig and node groups
+	// disappear one by one. Looking them up would only cost API calls on every delete poll,
+	// and a lookup error would end the delete wait too early ("not found") or fail it.
+	// Return what the cluster record itself holds.
+	if strings.EqualFold(cluster.Status, clusterStatusDeleteInProgress) {
+		return setDeletingClusterInfo(cluster), cluster.KeyPair, nil
+	}
+
 	clusterName := cluster.Name
 
 	version, err := getClusterVersion(cluster)
@@ -748,6 +771,37 @@ func (nch *NhnCloudClusterHandler) getClusterInfoWithoutNodeGroupList(clusterId 
 	return clusterInfo, cluster.KeyPair, nil
 }
 
+// setDeletingClusterInfo builds ClusterInfo from the cluster record alone, without calling
+// the network, kubeconfig or node group APIs.
+func setDeletingClusterInfo(cluster *clusters.Cluster) *irs.ClusterInfo {
+	version, _ := getClusterVersion(cluster)
+
+	endpoint := "Endpoint is not ready yet!"
+	if !strings.EqualFold(cluster.APIAddress, "") {
+		endpoint = cluster.APIAddress
+	}
+
+	clusterInfo := &irs.ClusterInfo{
+		IId: irs.IID{
+			NameId:   cluster.Name,
+			SystemId: cluster.UUID,
+		},
+		Version: version,
+		Network: irs.NetworkInfo{
+			VpcIID:     irs.IID{SystemId: cluster.FixedNetwork},
+			SubnetIIDs: []irs.IID{{SystemId: cluster.FixedSubnet}},
+		},
+		Status:      convertClusterStatusToClusterInfoStatus(cluster),
+		CreatedTime: cluster.CreatedAt,
+		AccessInfo: irs.AccessInfo{
+			Endpoint: endpoint,
+		},
+	}
+	clusterInfo.KeyValueList = irs.StructToKeyValueList(cluster)
+
+	return clusterInfo
+}
+
 func (nch *NhnCloudClusterHandler) getClusterInfoListWithoutNodeGroupList() ([]*irs.ClusterInfo, error) {
 	clusterList, err := nhnGetClusterList(nch.ClusterClient)
 	if err != nil {
@@ -777,6 +831,11 @@ func (nch *NhnCloudClusterHandler) getClusterInfo(clusterId string) (clusterInfo
 	if err != nil {
 		err = fmt.Errorf("failed to get ClusterInfo: %v", err)
 		return nil, err
+	}
+
+	// While the cluster is being deleted, its node groups are being deleted too.
+	if clusterInfo.Status == irs.ClusterDeleting {
+		return clusterInfo, nil
 	}
 
 	for _, kv := range clusterInfo.KeyValueList {
@@ -1262,7 +1321,7 @@ func (nch *NhnCloudClusterHandler) createCluster(clusterReqInfo *irs.ClusterInfo
 	imageName := firstNodeGroupInfo.ImageIID.NameId
 
 	if strings.EqualFold(imageName, "") || strings.EqualFold(imageName, "default") {
-		image, err := nch.getContainerImageByNamePrefix(defaultContainerImageNamePrefix)
+		image, err := nch.getDefaultContainerImage()
 		if err != nil {
 			err = fmt.Errorf("failed to create a cluster(%s): %v", clusterName, err)
 			return "", err
@@ -1330,7 +1389,7 @@ func (nch *NhnCloudClusterHandler) createCluster(clusterReqInfo *irs.ClusterInfo
 }
 
 func (nch *NhnCloudClusterHandler) deleteCluster(clusterId string) error {
-	// cluster subresource Clean 현재 없음
+	// no cluster subresource cleanup yet
 
 	err := nhnDeleteCluster(nch.ClusterClient, clusterId)
 	if err != nil {
@@ -1535,7 +1594,7 @@ func (nch *NhnCloudClusterHandler) createNodeGroup(clusterId string, nodeGroupRe
 	imageId := ""
 
 	if strings.EqualFold(imageName, "") || strings.EqualFold(imageName, "default") {
-		image, err := nch.getContainerImageByNamePrefix(defaultContainerImageNamePrefix)
+		image, err := nch.getDefaultContainerImage()
 		if err != nil {
 			err = fmt.Errorf("failed to create a node group(%s) of cluster(id=%s): %v",
 				nodeGroupName, clusterId, err)
@@ -1583,7 +1642,7 @@ func (nch *NhnCloudClusterHandler) createNodeGroup(clusterId string, nodeGroupRe
 }
 
 func (nch *NhnCloudClusterHandler) deleteNodeGroup(clusterId, nodeGroupId string) error {
-	// nodeGroup subresource Clean 현재 없음
+	// no nodeGroup subresource cleanup yet
 
 	err := nhnDeleteNodeGroup(nch.ClusterClient, clusterId, nodeGroupId)
 	if err != nil {
@@ -1640,19 +1699,98 @@ func (nch *NhnCloudClusterHandler) isValidContainerImageId(imageId string) (bool
 	return false, nil
 }
 
-func (nch *NhnCloudClusterHandler) getContainerImageByNamePrefix(imageNamePrefix string) (images.Image, error) {
+// getDefaultContainerImage returns the container image used when no image is specified.
+// It prefers the newest image whose name starts with defaultContainerImageNamePrefix,
+// and falls back to the newest image of defaultContainerImageFamilyPrefix if none matches.
+func (nch *NhnCloudClusterHandler) getDefaultContainerImage() (images.Image, error) {
 	imageList, err := nhnGetContainerImageList(nch.ImageClient)
 	if err != nil {
 		return images.Image{}, err
 	}
 
-	for _, image := range imageList {
-		if strings.Contains(image.Name, imageNamePrefix) {
-			return image, nil
-		}
+	if image, ok := selectNewestContainerImage(imageList, defaultContainerImageNamePrefix); ok {
+		return image, nil
 	}
 
-	return images.Image{}, fmt.Errorf("no container image with name prefix(%s)", imageNamePrefix)
+	if image, ok := selectNewestContainerImage(imageList, defaultContainerImageFamilyPrefix); ok {
+		cblogger.Infof("no container image with name prefix(%s); falling back to the newest %s image(%s[ID=%s])",
+			defaultContainerImageNamePrefix, defaultContainerImageFamilyPrefix, image.Name, image.ID)
+		return image, nil
+	}
+
+	var available []string
+	for _, image := range imageList {
+		available = append(available, fmt.Sprintf("%s[ID=%s]", image.Name, image.ID))
+	}
+	return images.Image{}, fmt.Errorf("no default container image with name prefix(%s) or (%s); available container images: (%s)",
+		defaultContainerImageNamePrefix, defaultContainerImageFamilyPrefix, strings.Join(available, ", "))
+}
+
+var containerImageVersionRegexp = regexp.MustCompile(`\d+(?:\.\d+)*`)
+
+// parseContainerImageVersion extracts the first dotted version number after the given prefix
+// (e.g. "Ubuntu Server 24.04.5 LTS - Container (2026.11.19)" -> [24 4 5]).
+func parseContainerImageVersion(name, prefix string) []int {
+	rest := strings.TrimPrefix(strings.TrimSpace(name), prefix)
+	match := containerImageVersionRegexp.FindString(rest)
+	if match == "" {
+		return nil
+	}
+	var version []int
+	for _, part := range strings.Split(match, ".") {
+		n, err := strconv.Atoi(part)
+		if err != nil {
+			return nil
+		}
+		version = append(version, n)
+	}
+	return version
+}
+
+func compareVersions(a, b []int) int {
+	for i := 0; i < len(a) || i < len(b); i++ {
+		var x, y int
+		if i < len(a) {
+			x = a[i]
+		}
+		if i < len(b) {
+			y = b[i]
+		}
+		if x != y {
+			if x < y {
+				return -1
+			}
+			return 1
+		}
+	}
+	return 0
+}
+
+// selectNewestContainerImage deterministically picks the newest image whose name starts with prefix:
+// highest version number first, then lexicographically greatest name (build date suffix), then greatest ID.
+func selectNewestContainerImage(imageList []images.Image, prefix string) (images.Image, bool) {
+	var candidates []images.Image
+	for _, image := range imageList {
+		if strings.HasPrefix(strings.TrimSpace(image.Name), prefix) {
+			candidates = append(candidates, image)
+		}
+	}
+	if len(candidates) == 0 {
+		return images.Image{}, false
+	}
+
+	sort.SliceStable(candidates, func(i, j int) bool {
+		if c := compareVersions(parseContainerImageVersion(candidates[i].Name, prefix),
+			parseContainerImageVersion(candidates[j].Name, prefix)); c != 0 {
+			return c > 0
+		}
+		if candidates[i].Name != candidates[j].Name {
+			return candidates[i].Name > candidates[j].Name
+		}
+		return candidates[i].ID > candidates[j].ID
+	})
+
+	return candidates[0], true
 }
 
 func (nch *NhnCloudClusterHandler) getAvailableContainerImageList() ([]string, error) {
@@ -2010,7 +2148,6 @@ func nhnGetVpcList(scNetwork *nhnsdk.ServiceClient, external bool) ([]vpcs.VPC, 
 func nhnGetNetworkList(scNetwork *nhnsdk.ServiceClient, external bool) ([]networks.Network, error) {
 	listOpts := networks.ListOpts{
 		RouterExternal: external,
-		//		Shared:         true,
 	}
 	allPages, err := networks.List(scNetwork, listOpts).AllPages()
 	if err != nil {
@@ -2049,7 +2186,6 @@ func nhnGetSubnetListInNetwork(scNetwork *nhnsdk.ServiceClient, networkId string
 func nhnGetSubnetById(scNetwork *nhnsdk.ServiceClient, subnetId string) (*subnets.Subnet, error) {
 	listOpts := subnets.ListOpts{
 		ID: subnetId,
-		//RouterExternal: true,
 	}
 	allPages, err := subnets.List(scNetwork, listOpts).AllPages()
 	if err != nil {
@@ -2087,7 +2223,6 @@ func nhnGetVpc(scNetwork *nhnsdk.ServiceClient, vpcId string) (*vpcs.VPC, error)
 func nhnGetVpcById(scNetwork *nhnsdk.ServiceClient, vpcId string) (*vpcs.VPC, error) {
 	listOpts := vpcs.ListOpts{
 		ID: vpcId,
-		//RouterExternal: true,
 	}
 	allPages, err := vpcs.List(scNetwork, listOpts).AllPages()
 	if err != nil {
@@ -2164,7 +2299,7 @@ func validateNodeGroupInfoList(nodeGroupInfoList []irs.NodeGroupInfo) error {
 		return fmt.Errorf("Node Group must be specified")
 	}
 
-	// NHN Cloud의 KeyPair는 클러스터 의존, NodeGroup에 의존하지 않음
+	// NHN Cloud keypairs belong to the cluster, not to a node group
 	var firstKeypairId *irs.IID
 	for i, nodeGroupInfo := range nodeGroupInfoList {
 		if nodeGroupInfo.IId.NameId == "" {
@@ -2179,7 +2314,7 @@ func validateNodeGroupInfoList(nodeGroupInfoList []irs.NodeGroupInfo) error {
 			}
 			firstKeypairId = &nodeGroupInfo.KeyPairIID
 		} else {
-			// NameId, SystemId 둘다 값이 있음
+			// both NameId and SystemId are set
 			if nodeGroupInfo.KeyPairIID.NameId != "" && nodeGroupInfo.KeyPairIID.SystemId != "" {
 				if nodeGroupInfo.KeyPairIID.NameId != firstKeypairId.NameId || nodeGroupInfo.KeyPairIID.SystemId != firstKeypairId.SystemId {
 					return fmt.Errorf("Node Group's keypair must all be the same")
@@ -2277,7 +2412,6 @@ func validateAtChangeNodeGroupScaling(minNodeSize int, maxNodeSize int) error {
 
 	return nil
 }
-
 
 func (nch *NhnCloudClusterHandler) ListIID() ([]*irs.IID, error) {
 	defer func() {

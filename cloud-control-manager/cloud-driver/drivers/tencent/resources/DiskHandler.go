@@ -22,12 +22,13 @@ type TencentDiskHandler struct {
 const (
 	Disk_Status_Attached   = "ATTACHED"
 	Disk_Status_Unattached = "UNATTACHED"
+	Disk_Status_ToRecycle  = "TORECYCLE" // terminated and moved to the recycle bin
 )
 
 /*
-CreateDisk 이후에 DescribeDisks 호출하여 상태가 UNATTACHED 또는 ATTACHED면 정상적으로 생성된 것임
-비동기로 처리되기는 하나 생성 직후 호출해도 정상적으로 상태값을 받아옴
-따라서 Operation이 완료되길 기다리는 function(WaitForXXX)은 만들지 않음
+After CreateDisk, DescribeDisks returns UNATTACHED or ATTACHED once the disk is created.
+Creation is asynchronous, but the status is available right after the call,
+so there is no WaitForXXX function.
 */
 func (DiskHandler *TencentDiskHandler) CreateDisk(diskReqInfo irs.DiskInfo) (irs.DiskInfo, error) {
 	hiscallInfo := GetCallLogScheme(DiskHandler.Region, call.DISK, diskReqInfo.IId.NameId, "CreateDisk()")
@@ -42,7 +43,7 @@ func (DiskHandler *TencentDiskHandler) CreateDisk(diskReqInfo irs.DiskInfo) (irs
 		return irs.DiskInfo{}, errors.New("A disk with the name " + diskReqInfo.IId.NameId + " already exists.")
 	}
 
-	// region base이므로 특정 zone을 지정시 해당 zone에 생성.
+	// Disks are region based; created in the given zone if one is specified.
 	zone := DiskHandler.Region.Zone
 	if diskReqInfo.Zone != "" {
 		zone = diskReqInfo.Zone
@@ -203,7 +204,32 @@ func (DiskHandler *TencentDiskHandler) DeleteDisk(diskIID irs.IID) (bool, error)
 	}
 	calllogger.Info(call.String(hiscallInfo))
 
+	// TerminateDisks is asynchronous: wait until the disk is gone or in the recycle bin.
+	if err := DiskHandler.waitForDiskTerminated(diskIID.SystemId); err != nil {
+		cblogger.Error(err)
+		return false, err
+	}
+
 	return true, nil
+}
+
+// waitForDiskTerminated polls DescribeDisks until the disk is no longer listed or is TORECYCLE.
+func (DiskHandler *TencentDiskHandler) waitForDiskTerminated(diskId string) error {
+	return waitUntil("the deletion of the disk "+diskId, deleteWaitTimeout, deleteWaitInterval, func() (bool, error) {
+		disks, err := DescribeDisks(DiskHandler.Client, []irs.IID{{SystemId: diskId}})
+		if err != nil {
+			if isTencentNotFoundError(err) {
+				return true, nil
+			}
+			return false, err
+		}
+		for _, disk := range disks {
+			if disk != nil && disk.DiskId != nil && *disk.DiskId == diskId {
+				return disk.DiskState != nil && *disk.DiskState == Disk_Status_ToRecycle, nil
+			}
+		}
+		return true, nil
+	})
 }
 
 func (DiskHandler *TencentDiskHandler) AttachDisk(diskIID irs.IID, ownerVM irs.IID) (irs.DiskInfo, error) {
@@ -280,21 +306,30 @@ func convertDiskInfo(diskResp *cbs.Disk) (irs.DiskInfo, error) {
 		}
 	}
 
-	// 2025-03-13 StructToKeyValueList 사용으로 변경
 	diskInfo.KeyValueList = irs.StructToKeyValueList(diskResp)
 	return diskInfo, nil
 }
 
+// convertTenStatusToDiskStatus maps the Tencent DiskState (UNATTACHED, ATTACHING, ATTACHED, DETACHING,
+// EXPANDING, ROLLBACKING, TORECYCLE, DUMPING) to a Spider disk status.
 func convertTenStatusToDiskStatus(diskInfo *cbs.Disk) irs.DiskStatus {
-	var returnStatus irs.DiskStatus
-
-	if *diskInfo.Attached {
-		returnStatus = irs.DiskAttached
-	} else {
-		returnStatus = irs.DiskAvailable
+	if diskInfo.DiskState != nil {
+		switch *diskInfo.DiskState {
+		case Disk_Status_ToRecycle:
+			// Terminated: in the recycle bin, not usable any more.
+			return irs.DiskDeleting
+		case Disk_Status_Attached:
+			return irs.DiskAttached
+		case Disk_Status_Unattached:
+			return irs.DiskAvailable
+		}
 	}
 
-	return returnStatus
+	// Transitional states (ATTACHING, DETACHING, EXPANDING, ...) or no state: use the attachment flag.
+	if diskInfo.Attached != nil && *diskInfo.Attached {
+		return irs.DiskAttached
+	}
+	return irs.DiskAvailable
 }
 
 func validateDisk(diskReqInfo *irs.DiskInfo) error {
@@ -341,8 +376,8 @@ func validateChangeDiskSize(diskInfo irs.DiskInfo, newSize string) error {
 }
 
 /*
-disk가 존재하는지 check
-동일이름이 없으면 false, 있으면 true
+diskExist checks whether a disk with the given name exists.
+Returns false if no resource has the name, true otherwise.
 */
 func (DiskHandler *TencentDiskHandler) diskExist(chkName string) (bool, error) {
 	cblogger.Debugf("chkName : %s", chkName)

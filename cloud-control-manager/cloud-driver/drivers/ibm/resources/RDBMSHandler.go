@@ -400,7 +400,25 @@ func (handler *IbmRDBMSHandler) CreateRDBMS(rdbmsReqInfo irs.RDBMSInfo) (irs.RDB
 		}
 	}
 
+	// The CreateResourceInstance result is a snapshot taken at provisioning time
+	// (state "provisioning", no endpoint). Read the instance again now that it is
+	// ready, so the caller gets its current status and endpoint.
+	createdIID := irs.IID{NameId: rdbmsReqInfo.IId.NameId, SystemId: resourceInstanceID}
+	createdInfo, getErr := handler.GetRDBMS(createdIID)
+	if getErr == nil {
+		// GetRDBMS does not report these; keep the requested values.
+		if createdInfo.MasterUserName == "" {
+			createdInfo.MasterUserName = rdbmsReqInfo.MasterUserName
+		}
+		createdInfo.HighAvailability = createdInfo.HighAvailability || rdbmsReqInfo.HighAvailability
+		return createdInfo, nil
+	}
+	cblogger.Warnf("[IBM] CreateRDBMS: failed to read created RDBMS %s(%s), returning request-based info: %v",
+		createdIID.NameId, createdIID.SystemId, getErr)
+
 	info := handler.convertResourceInstanceToRDBMSInfo(result)
+	// The instance reached "active" above; the snapshot still says "provisioning".
+	info.Status = irs.RDBMSAvailable
 	info.DBEngineVersion = rdbmsReqInfo.DBEngineVersion
 	info.StorageSize = rdbmsReqInfo.StorageSize
 	info.DBSpec = rdbmsReqInfo.DBSpec
@@ -723,14 +741,28 @@ func (handler *IbmRDBMSHandler) GetRDBMS(rdbmsIID irs.IID) (irs.RDBMSInfo, error
 		ID: &rdbmsIID.SystemId,
 	}
 
-	result, _, err := handler.ResourceController.GetResourceInstance(getOpts)
+	result, resp, err := handler.ResourceController.GetResourceInstance(getOpts)
 	hiscallInfo.ElapsedTime = call.Elapsed(start)
 	if err != nil {
+		if resp != nil && (resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone) {
+			err = fmt.Errorf("IBM RDBMS %s(%s) does not exist: %w", rdbmsIID.NameId, rdbmsIID.SystemId, err)
+		}
 		cblogger.Error(err)
 		LoggingError(hiscallInfo, err)
 		return irs.RDBMSInfo{}, err
 	}
 	calllogger.Info(call.String(hiscallInfo))
+
+	// IBM Resource Controller keeps returning a deleted instance by ID with
+	// state "removed" (or "pending_reclamation") long after deletion, while the
+	// console no longer shows it. Report it as non-existent so callers do not
+	// render a ghost RDBMS built from the stale record and driver defaults.
+	if result != nil && result.State != nil && isIBMInstanceRemovedState(*result.State) {
+		err := fmt.Errorf("IBM RDBMS %s(%s) does not exist (state: %s)", rdbmsIID.NameId, rdbmsIID.SystemId, *result.State)
+		cblogger.Error(err)
+		LoggingError(hiscallInfo, err)
+		return irs.RDBMSInfo{}, err
+	}
 
 	info := handler.convertResourceInstanceToRDBMSInfo(result)
 
@@ -767,9 +799,38 @@ func (handler *IbmRDBMSHandler) DeleteRDBMS(rdbmsIID irs.IID) (bool, error) {
 		ID: &rdbmsIID.SystemId,
 	}
 
-	_, err := handler.ResourceController.DeleteResourceInstance(deleteOpts)
+	resp, err := handler.ResourceController.DeleteResourceInstance(deleteOpts)
 	hiscallInfo.ElapsedTime = call.Elapsed(start)
 	if err != nil {
+		// IBM Resource Controller returns 410 Gone when the instance is already
+		// removed or pending reclamation (e.g., a previous delete succeeded on the
+		// CSP side but the caller timed out and retried, or it was deleted via the
+		// console). The desired end state is reached, so treat it as success.
+		if resp != nil && resp.StatusCode == http.StatusGone {
+			cblogger.Warnf("[IBM] DeleteRDBMS: instance %s(%s) is already removed (410 Gone); treating as deleted",
+				rdbmsIID.NameId, rdbmsIID.SystemId)
+			calllogger.Info(call.String(hiscallInfo))
+			return true, nil
+		}
+		// A delete on an instance that is already pending reclamation (e.g., the previous
+		// delete timed out while waiting, then the CSP finished it) is rejected with a non-410
+		// error. Check the current state: if it is already removed, the deletion is done.
+		if handler.isResourceInstanceRemoved(rdbmsIID.SystemId) {
+			cblogger.Warnf("[IBM] DeleteRDBMS: instance %s(%s) is already removed or pending reclamation; treating as deleted (delete error: %v)",
+				rdbmsIID.NameId, rdbmsIID.SystemId, err)
+			calllogger.Info(call.String(hiscallInfo))
+			return true, nil
+		}
+		cblogger.Error(err)
+		LoggingError(hiscallInfo, err)
+		return false, err
+	}
+
+	// The Resource Controller deletes asynchronously. Wait until the instance is removed,
+	// so the caller does not drop the metadata (and the user does not delete the VPC/subnet
+	// it uses) while the instance still exists. On a timeout an error is returned, so the
+	// metadata is kept and the deletion can be checked later.
+	if err := handler.waitForResourceInstanceRemoved(rdbmsIID.SystemId, 30*time.Minute); err != nil {
 		cblogger.Error(err)
 		LoggingError(hiscallInfo, err)
 		return false, err
@@ -777,6 +838,38 @@ func (handler *IbmRDBMSHandler) DeleteRDBMS(rdbmsIID irs.IID) (bool, error) {
 	calllogger.Info(call.String(hiscallInfo))
 
 	return true, nil
+}
+
+// isResourceInstanceRemoved reports whether the resource instance is gone (404/410) or in a
+// removed state ("removed" / "pending_reclamation").
+func (handler *IbmRDBMSHandler) isResourceInstanceRemoved(instanceId string) bool {
+	result, resp, err := handler.ResourceController.GetResourceInstance(&resourcecontrollerv2.GetResourceInstanceOptions{ID: &instanceId})
+	if err != nil {
+		return resp != nil && (resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone)
+	}
+	return result != nil && result.State != nil && isIBMInstanceRemovedState(*result.State)
+}
+
+// waitForResourceInstanceRemoved polls until the resource instance is gone (404/410) or in a
+// removed state ("removed" / "pending_reclamation").
+func (handler *IbmRDBMSHandler) waitForResourceInstanceRemoved(instanceId string, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		result, resp, err := handler.ResourceController.GetResourceInstance(&resourcecontrollerv2.GetResourceInstanceOptions{ID: &instanceId})
+		if err != nil {
+			if resp != nil && (resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone) {
+				return nil
+			}
+			cblogger.Warnf("[IBM] GetResourceInstance(%s) failed while waiting for deletion: %v; retrying", instanceId, err)
+		} else if result != nil && result.State != nil {
+			if isIBMInstanceRemovedState(*result.State) {
+				return nil
+			}
+			cblogger.Infof("[IBM] RDBMS %s state while waiting for deletion: %s", instanceId, *result.State)
+		}
+		time.Sleep(15 * time.Second)
+	}
+	return fmt.Errorf("timed out after %v waiting for RDBMS instance '%s' to be removed", timeout, instanceId)
 }
 
 // ===== Helper Functions =====
@@ -818,7 +911,12 @@ func (handler *IbmRDBMSHandler) listResourceInstances(serviceID string) ([]resou
 			break
 		}
 
-		allInstances = append(allInstances, result.Resources...)
+		for _, inst := range result.Resources {
+			if inst.State != nil && isIBMInstanceRemovedState(*inst.State) {
+				continue
+			}
+			allInstances = append(allInstances, inst)
+		}
 
 		if result.NextURL == nil || *result.NextURL == "" {
 			break
@@ -1052,14 +1150,32 @@ func applyIBMConnectionHosts(info *irs.RDBMSInfo, hosts []clouddatabasesv5.Conne
 	return nil
 }
 
+// isIBMInstanceRemovedState reports whether a Resource Controller instance state
+// means the instance has been deleted (removed, or awaiting reclamation).
+func isIBMInstanceRemovedState(state string) bool {
+	switch strings.ToLower(state) {
+	case "removed", "pending_reclamation":
+		return true
+	}
+	return false
+}
+
 func convertIBMStateToRDBMSStatus(state string) irs.RDBMSStatus {
 	switch state {
 	case "active":
 		return irs.RDBMSAvailable
-	case "provisioning":
+	case "pre_provisioning", "provisioning":
 		return irs.RDBMSCreating
-	case "inactive", "removed":
+	case "inactive":
 		return irs.RDBMSStopped
+	case "pending_removal":
+		// Deletion is in progress; the instance still exists until it becomes
+		// "pending_reclamation" or "removed".
+		return irs.RDBMSDeleting
+	case "removed", "pending_reclamation":
+		// Instance has been deleted (or is awaiting reclamation); it is not a
+		// stopped instance that can be resumed.
+		return irs.RDBMSDeleting
 	case "failed":
 		return irs.RDBMSError
 	default:

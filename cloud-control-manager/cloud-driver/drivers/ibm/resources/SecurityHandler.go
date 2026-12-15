@@ -30,7 +30,7 @@ func (securityHandler *IbmSecurityHandler) CreateSecurity(securityReqInfo irs.Se
 	hiscallInfo := GetCallLogScheme(securityHandler.Region, call.SECURITYGROUP, securityReqInfo.IId.NameId, "CreateSecurity()")
 	start := call.Start()
 
-	// req 체크
+	// Check req
 	err := checkSecurityReqInfo(securityReqInfo)
 	if err != nil {
 		createErr := errors.New(fmt.Sprintf("Failed to Create Security. err = %s", err.Error()))
@@ -294,9 +294,9 @@ func (securityHandler *IbmSecurityHandler) setSecurityGroupInfo(securityGroup vp
 		SearchService:  securityHandler.SearchService,
 	}
 
-	tags, err := tagHandler.ListTag(irs.SG, irs.IID{SystemId: *securityGroup.ID})
+	tags, err := listTagWithKnownCRN(&tagHandler, irs.SG, irs.IID{SystemId: *securityGroup.ID}, securityGroup.CRN) // CRN is in hand: skips re-reading the resource
 	if err != nil {
-		cblogger.Warn("Failed to get tags of the Key (" + *securityGroup.Name + "). err = " + err.Error())
+		cblogger.Warn("Failed to get tags of the security group (" + *securityGroup.Name + "). err = " + err.Error())
 	}
 
 	securityInfo.TagList = tags
@@ -451,7 +451,7 @@ func (securityHandler *IbmSecurityHandler) AddRules(sgIID irs.IID, securityRules
 		return irs.SecurityInfo{}, getErr
 	}
 	var updateRules []irs.SecurityRuleInfo
-	// 추가될 Rule 판단
+	// Decide the rules to add
 	for _, newRule := range *securityRules {
 		existCheck := false
 		for _, baseRule := range *securityGroupInfo.SecurityRules {

@@ -14,7 +14,6 @@ import (
 	"os"
 	"strconv"
 	"strings"
-	"sync"
 
 	ccm "github.com/cloud-barista/cb-spider/cloud-control-manager"
 	cres "github.com/cloud-barista/cb-spider/cloud-control-manager/cloud-driver/interfaces/resources"
@@ -257,8 +256,9 @@ func RegisterSubnet(connectionName string, zoneId string, vpcName string, userII
 		return nil, err
 	}
 
-	vpcSPLock.Lock(connectionName, userIID.NameId)
-	defer vpcSPLock.Unlock(connectionName, userIID.NameId)
+	// lock by owner VPC name, the same key used by AddSubnet/RemoveSubnet/DeleteVPC
+	vpcSPLock.Lock(connectionName, vpcName)
+	defer vpcSPLock.Unlock(connectionName, vpcName)
 
 	var iidInfoList []*VPCIIDInfo
 	// (1) check existence with NameId
@@ -380,8 +380,15 @@ func UnregisterSubnet(connectionName string, vpcName string, nameId string) (boo
 		return false, err
 	}
 
-	vpcSPLock.Lock(connectionName, nameId)
-	defer vpcSPLock.Unlock(connectionName, nameId)
+	// lock by owner VPC name, the same key used by AddSubnet/RemoveSubnet/DeleteVPC
+	vpcSPLock.Lock(connectionName, vpcName)
+	defer vpcSPLock.Unlock(connectionName, vpcName)
+
+	// reject while a VM being created refers to it (see InUseRegistry.go)
+	if err := checkNotInUse(connectionName, inUseSubnet, subnetRefName(vpcName, nameId), nameId); err != nil {
+		cblog.Error(err)
+		return false, err
+	}
 
 	// (1) check existence with NameId
 	var bool_ret bool
@@ -767,7 +774,7 @@ func ListVPC(connectionName string, rsType string) ([]*cres.VPCInfo, error) {
 	}
 
 	// (2) Get VPCInfo-list with IID-list
-	wg := new(sync.WaitGroup)
+	// each goroutine reports through its own channel; reading every channel below is the synchronization.
 	resultInfoList := []*cres.VPCInfo{}
 	var retChanInfos []chan ResultVPCInfo
 	for i := 0; i < len(iidInfoList); i++ {
@@ -775,15 +782,8 @@ func ListVPC(connectionName string, rsType string) ([]*cres.VPCInfo, error) {
 	}
 
 	for idx, iidInfo := range iidInfoList {
-
-		wg.Add(1)
-
 		go getVPCInfo(iidInfo.ConnectionName, handler, cres.IID{NameId: iidInfo.NameId, SystemId: iidInfo.SystemId}, retChanInfos[idx])
-
-		wg.Done()
-
 	}
-	wg.Wait()
 
 	var errList []string
 	for idx, retChanInfo := range retChanInfos {
@@ -813,15 +813,19 @@ func ListVPC(connectionName string, rsType string) ([]*cres.VPCInfo, error) {
 }
 
 func getVPCInfo(connectionName string, handler cres.VPCHandler, iid cres.IID, retInfo chan ResultVPCInfo) {
+	info, err := fetchVPCInfo(connectionName, handler, iid)
+	retInfo <- ResultVPCInfo{info, err}
+}
 
-	vpcSPLock.RLock(connectionName, iid.NameId)
+// fetchVPCInfo takes no vpcSPLock on purpose: it only reads (metadb + CSP), and ListVPC reads the
+// result channels in order, so one VPC waiting behind a writer would stall the whole list.
+// A VPC being created/deleted concurrently just shows up as not-found or partial info.
+func fetchVPCInfo(connectionName string, handler cres.VPCHandler, iid cres.IID) (cres.VPCInfo, error) {
 	// get resource(SystemId)
-	info, err := handler.GetVPC(getDriverIID(iid))
+	info, err := callDriver("GetVPC("+iid.NameId+")", func() (cres.VPCInfo, error) { return handler.GetVPC(getDriverIID(iid)) })
 	if err != nil {
-		vpcSPLock.RUnlock(connectionName, iid.NameId)
 		cblog.Error(err)
-		retInfo <- ResultVPCInfo{cres.VPCInfo{}, err}
-		return
+		return cres.VPCInfo{}, err
 	}
 
 	// set ResourceInfo(IID.NameId)
@@ -835,15 +839,14 @@ func getVPCInfo(connectionName string, handler cres.VPCHandler, iid cres.IID, re
 		err := infostore.GetByConditionsAndContain(&subnetIIDInfo, CONNECTION_NAME_COLUMN, connectionName,
 			OWNER_VPC_NAME_COLUMN, iid.NameId, SYSTEM_ID_COLUMN, subnetInfo.IId.SystemId)
 		if err != nil {
-			// if not found, continue
+			// if not found, continue: a CSP subnet that is not registered in Spider (ex: created
+			// outside Spider) is normal, so log at Debug to avoid one INFO line per such subnet.
 			if checkNotFoundError(err) {
-				cblog.Info(err)
+				cblog.Debug(err)
 				continue
 			}
-			vpcSPLock.RUnlock(connectionName, iid.NameId)
 			cblog.Error(err)
-			retInfo <- ResultVPCInfo{cres.VPCInfo{}, err}
-			return
+			return cres.VPCInfo{}, err
 		}
 		if subnetIIDInfo.NameId != "" { // insert only this user created.
 			subnetInfo.IId = getUserIID(cres.IID{NameId: subnetIIDInfo.NameId, SystemId: subnetIIDInfo.SystemId})
@@ -853,11 +856,9 @@ func getVPCInfo(connectionName string, handler cres.VPCHandler, iid cres.IID, re
 			subnetInfoList = append(subnetInfoList, subnetInfo)
 		}
 	}
-	vpcSPLock.RUnlock(connectionName, iid.NameId)
-
 	info.SubnetInfoList = subnetInfoList
 
-	retInfo <- ResultVPCInfo{info, nil}
+	return info, nil
 }
 
 // (1) get spiderIID(NameId)
@@ -935,7 +936,7 @@ func GetVPC(connectionName string, rsType string, nameID string) (*cres.VPCInfo,
 		if err != nil {
 			// if not found, continue
 			if checkNotFoundError(err) {
-				cblog.Info(err)
+				cblog.Debug(err) // a CSP subnet not registered in Spider: normal, see getVPCInfo()
 				continue
 			}
 			cblog.Error(err)
@@ -1146,7 +1147,7 @@ func AddSubnet(connectionName string, rsType string, vpcName string, reqInfo cre
 		if err != nil {
 			// if not found, continue
 			if checkNotFoundError(err) {
-				cblog.Info(err)
+				cblog.Debug(err) // a CSP subnet not registered in Spider: normal, see getVPCInfo()
 				continue
 			}
 			cblog.Error(err)
@@ -1299,6 +1300,12 @@ func RemoveSubnet(connectionName string, vpcName string, nameID string, force st
 	vpcSPLock.Lock(connectionName, vpcName)
 	defer vpcSPLock.Unlock(connectionName, vpcName)
 
+	// reject while a VM being created refers to it (see InUseRegistry.go)
+	if err := checkNotInUse(connectionName, inUseSubnet, subnetRefName(vpcName, nameID), nameID); err != nil {
+		cblog.Error(err)
+		return false, err
+	}
+
 	// (1) get spiderIID for creating driverIID
 	var iidInfo SubnetIIDInfo
 	if os.Getenv("PERMISSION_BASED_CONTROL_MODE") != "" {
@@ -1419,6 +1426,10 @@ func RemoveCSPSubnet(connectionName string, vpcName string, systemID string) (bo
 
 	iid := cres.IID{NameId: "", SystemId: systemID}
 
+	// serialize with other subnet changes and DeleteVPC on the owner VPC
+	vpcSPLock.Lock(connectionName, vpcName)
+	defer vpcSPLock.Unlock(connectionName, vpcName)
+
 	// delete Resource(SystemId)
 	result := false
 	// get owner vpc IIDInfo
@@ -1486,6 +1497,12 @@ func DeleteVPC(connectionName string, rsType string, nameID string, force string
 	vpcSPLock.Lock(connectionName, nameID)
 	defer vpcSPLock.Unlock(connectionName, nameID)
 
+	// reject while a VM being created refers to it (see InUseRegistry.go)
+	if err := checkNotInUse(connectionName, inUseVPC, nameID, nameID); err != nil {
+		cblog.Error(err)
+		return false, err
+	}
+
 	// (1) get spiderIID for creating driverIID
 	var iidInfo VPCIIDInfo
 	if os.Getenv("PERMISSION_BASED_CONTROL_MODE") != "" {
@@ -1519,7 +1536,14 @@ func DeleteVPC(connectionName string, rsType string, nameID string, force string
 			for _, subnetInfo := range subnetIIDInfoList {
 				subnetDriverIId := getDriverIID(cres.IID{NameId: subnetInfo.NameId, SystemId: subnetInfo.SystemId})
 				if _, removeErr := handler.(cres.VPCHandler).RemoveSubnet(driverIId, subnetDriverIId); removeErr != nil {
-					cblog.Warnf("DeleteVPC: failed to remove subnet %s (continuing): %v", subnetInfo.NameId, removeErr)
+					// Do not delete the VPC from metadb while a subnet (KT tier) remains in the CSP:
+					// it used to continue and leave an orphan tier that blocks re-creating the same CIDR (409).
+					if checkNotFoundError(removeErr) || force == "true" {
+						cblog.Warnf("DeleteVPC: failed to remove subnet %s (continuing): %v", subnetInfo.NameId, removeErr)
+					} else {
+						cblog.Error(removeErr)
+						return false, fmt.Errorf("failed to remove the subnet '%s' of VPC '%s': %w", subnetInfo.NameId, iidInfo.NameId, removeErr)
+					}
 				}
 			}
 		}

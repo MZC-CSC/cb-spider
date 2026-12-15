@@ -610,6 +610,7 @@ func StartVM(connectionName string, rsType string, reqInfo cres.VMReqInfo, IDTra
 		"resources.VMReqInfo:VMUserId",     // because can be set without VM User
 		"resources.VMReqInfo:VMUserPasswd", // because can be set without VM PW
 		"resources.VMReqInfo:UserData",     // optional; empty means the driver's default account setup is used
+		"resources.VMReqInfo:PublicKey",    // SpiderLib-only; not exposed over REST, so always empty here
 	}
 
 	err = ValidateStruct(reqInfo, emptyPermissionList)
@@ -647,6 +648,23 @@ func StartVM(connectionName string, rsType string, reqInfo cres.VMReqInfo, IDTra
 		cblog.Error(err)
 		return nil, err
 	}
+
+	// Mark the VPC, Subnet, SecurityGroups and KeyPair as in use until this create ends, so that
+	// deleting them meanwhile is rejected (verified: a delete during the create made the VM fail or
+	// left it without a network on NHN, KT, Tencent and OpenStack). Get/List and other creates are not blocked.
+	sgNames := make([]string, 0, len(reqInfo.SecurityGroupIIDs))
+	for _, sg := range reqInfo.SecurityGroupIIDs {
+		sgNames = append(sgNames, sg.NameId)
+	}
+	createRefs := registerCreateRefs(connectionName, createRefTargets{
+		OwnerKind:   "VM",
+		OwnerName:   reqInfo.IId.NameId,
+		VPCName:     reqInfo.VpcIID.NameId,
+		SubnetNames: []string{reqInfo.SubnetIID.NameId},
+		SGNames:     sgNames,
+		KeyName:     reqInfo.KeyPairIID.NameId,
+	})
+	defer createRefs.release()
 
 	// Get ZoneId from input SubnetIID
 	var subnetIIDInfo SubnetIIDInfo
@@ -844,6 +862,13 @@ func StartVM(connectionName string, rsType string, reqInfo cres.VMReqInfo, IDTra
 			if err != nil {
 				cblog.Error(err)
 				if checkNotFoundError(err) { // VM is not created yet.
+					// wait before retrying: it used to 'continue' immediately, calling the CSP in a tight
+					// loop for as long as the VM was not visible yet
+					if !waiter.Wait() {
+						callInfo.ErrorMSG = err.Error()
+						callogger.Info(call.String(callInfo))
+						return nil, fmt.Errorf("[%s] Failed to Start VM %s: the VM is not found after %v: %w", connectionName, reqIId.NameId, waiter.Timeout, err)
+					}
 					continue
 				}
 				callInfo.ErrorMSG = err.Error()
@@ -987,10 +1012,16 @@ func StartVM(connectionName string, rsType string, reqInfo cres.VMReqInfo, IDTra
 			// Get Price Info from MC-Insight API
 			priceInfo = fetchPriceFromMCInsight(providerName, regionName, zoneName, reqInfo.VMSpecName)
 
+			// the zone where the VM was created: the zone of its subnet (it can differ from the connection's
+			// default zone, e.g. Subnet 2 of the multi-connection VPC), as the VM page queries with that zone
+			recentZone := zoneName
+			if subnetIIDInfo.ZoneId != "" {
+				recentZone = subnetIIDInfo.ZoneId
+			}
 			err = InsertOrUpdateVMRecent(
 				providerName,
 				regionName,
-				zoneName,
+				recentZone,
 				reqInfo.ImageIID.NameId,
 				reqInfo.VMSpecName,
 				elapsedSeconds,
@@ -1064,9 +1095,11 @@ func checkImageType(reqInfo *cres.VMReqInfo) error {
 	}
 	if reqInfo.ImageType == cres.MyImage {
 		// Note: CSP drivers support custom RootDiskType and RootDiskSize for MyImage.
-		// checking to add Data-Disks
-		if reqInfo.DataDiskIIDs == nil && len(reqInfo.DataDiskIIDs) > 0 {
-			return errors.New("MyImage can not have a Data-Disk!!")
+		// checking to add Data-Disks: a MyImage already carries the data disks of its source VM,
+		// which are created and registered automatically with the new VM (see setNameId).
+		// ('== nil' here was a typo that made this check always false since 2022.)
+		if len(reqInfo.DataDiskIIDs) > 0 {
+			return errors.New("MyImage can not have a Data-Disk!! (the data disks included in the MyImage are created with the VM)")
 		}
 	}
 	return nil
@@ -1477,7 +1510,7 @@ func setNameId(ConnectionName string, vmInfo *cres.VMInfo, reqInfo *cres.VMReqIn
 				}
 				castedIIDInfo, err := getAuthIIDInfoBySystemIdContain(&iidInfoList, diskIID.SystemId)
 				if err != nil {
-					if !strings.Contains(err.Error(), "does not exist") { // Skip the solution for local disks created by the ECS i2.xlarge instance type.
+					if !checkNotFoundError(err) { // not found: local disks of the ECS i2.xlarge instance type, or a disk not in Spider's metadb - skip
 						cblog.Error(err)
 						return err
 					} else {
@@ -1489,7 +1522,7 @@ func setNameId(ConnectionName string, vmInfo *cres.VMInfo, reqInfo *cres.VMReqIn
 			} else {
 				err := infostore.GetByContain(&iidInfo, CONNECTION_NAME_COLUMN, ConnectionName, SYSTEM_ID_COLUMN, diskIID.SystemId)
 				if err != nil {
-					if !strings.Contains(err.Error(), "does not exist") { // Skip the solution for local disks created by the ECS i2.xlarge instance type.
+					if !checkNotFoundError(err) { // not found: local disks of the ECS i2.xlarge instance type, or a disk not in Spider's metadb - skip
 						cblog.Error(err)
 						return err
 					} else {
@@ -1600,23 +1633,27 @@ func ListVM(connectionName string, rsType string) ([]*cres.VMInfo, error) {
 
 func getVMInfo(connectionName string, zoneId string, iid cres.IID, retInfo chan ResultVMInfo) {
 
+	// every path must send a result: ListVM waits for one result from each VM
 	cldConn, err := ccm.GetZoneLevelCloudConnection(connectionName, zoneId)
 	if err != nil {
 		cblog.Error(err)
+		retInfo <- ResultVMInfo{cres.VMInfo{}, err}
 		return
 	}
 
 	handler, err := cldConn.CreateVMHandler()
 	if err != nil {
 		cblog.Error(err)
+		retInfo <- ResultVMInfo{cres.VMInfo{}, err}
 		return
 	}
 
-	vmSPLock.RLock(connectionName, iid.NameId)
+	// No vmSPLock here (like ListVPC and ListVMStatus): DeleteVM holds the VM write lock while it
+	// waits for termination (up to 10 min), and a read lock here would stall the whole ListVM.
+	// A VM being deleted is returned as its current CSP state, or as an IID-only entry on error.
 	// get resource(SystemId)
-	info, err := handler.GetVM(getDriverIID(iid))
+	info, err := callDriver("GetVM("+iid.NameId+")", func() (cres.VMInfo, error) { return handler.GetVM(getDriverIID(iid)) })
 	if err != nil {
-		vmSPLock.RUnlock(connectionName, iid.NameId)
 		cblog.Error(err)
 		retInfo <- ResultVMInfo{cres.VMInfo{}, err}
 		return
@@ -1627,12 +1664,10 @@ func getVMInfo(connectionName string, zoneId string, iid cres.IID, retInfo chan 
 
 	err = getSetNameId(connectionName, &info)
 	if err != nil {
-		vmSPLock.RUnlock(connectionName, iid.NameId)
 		cblog.Error(err)
 		retInfo <- ResultVMInfo{cres.VMInfo{}, err}
 		return
 	}
-	vmSPLock.RUnlock(connectionName, iid.NameId)
 
 	// check Winddows GuestOS
 	isWindowsOS := false
@@ -1863,7 +1898,7 @@ func getSetNameId(ConnectionName string, vmInfo *cres.VMInfo) error {
 			}
 			castedIIDInfo, err := getAuthIIDInfoBySystemIdContain(&iidInfoList, diskIID.SystemId)
 			if err != nil {
-				if !strings.Contains(err.Error(), "does not exist") { // Skip the solution for local disks created by the ECS i2.xlarge instance type.
+				if !checkNotFoundError(err) { // not found: local disks of the ECS i2.xlarge instance type, or a disk not in Spider's metadb - skip
 					cblog.Error(err)
 					return err
 				} else {
@@ -1875,7 +1910,7 @@ func getSetNameId(ConnectionName string, vmInfo *cres.VMInfo) error {
 		} else {
 			err := infostore.GetByContain(&iidInfo, CONNECTION_NAME_COLUMN, ConnectionName, SYSTEM_ID_COLUMN, diskIID.SystemId)
 			if err != nil {
-				if !strings.Contains(err.Error(), "does not exist") { // Skip the solution for local disks created by the ECS i2.xlarge instance type.
+				if !checkNotFoundError(err) { // not found: local disks of the ECS i2.xlarge instance type, or a disk not in Spider's metadb - skip
 					cblog.Error(err)
 					return err
 				} else {
@@ -2078,61 +2113,81 @@ func ListVMStatus(connectionName string, rsType string) ([]*cres.VMStatusInfo, e
 	}
 
 	// (2) get VMStatusInfo List with iidInfoList
+	// Each VM status is a separate CSP call, so the VMs are looked up in parallel.
+	// The result keeps the order of iidInfoList, and the first error in that order is returned.
+	statusList := make([]cres.VMStatus, len(iidInfoList))
+	errList := make([]error, len(iidInfoList))
+	wg := new(sync.WaitGroup)
+	for idx, iidInfo := range iidInfoList {
+		wg.Add(1)
+		go func(idx int, iidInfo *VMIIDInfo) {
+			defer wg.Done()
+			statusList[idx], errList[idx] = getVMStatusWithWait(connectionName, iidInfo)
+		}(idx, iidInfo)
+	}
+	wg.Wait()
+
 	infoList2 := []*cres.VMStatusInfo{}
-	for _, iidInfo := range iidInfoList {
-
-		/* temporarily unlock
-		   vmSPLock.RLock(connectionName, iidInfo.IId.NameId)
-		*/
-
-		// 2. get CSP:VMStatus(SystemId)
-		var statusInfo cres.VMStatus
-		driverIID := getDriverIID(cres.IID{NameId: iidInfo.NameId, SystemId: iidInfo.SystemId})
-
-		// need to wait for https://github.com/cloud-barista/cb-spider/pull/1244#issuecomment-2253741979
-		waiter := NewWaiter(3, 60) // 3 seconds sleep, 60 seconds timeout
-
-		for {
-			cldConn, err := ccm.GetZoneLevelCloudConnection(connectionName, iidInfo.ZoneId)
-			if err != nil {
-				cblog.Error(err)
-				return nil, err
-			}
-
-			handler, err := cldConn.CreateVMHandler()
-			if err != nil {
-				cblog.Error(err)
-				return nil, err
-			}
-
-			statusInfo, err = handler.GetVMStatus(driverIID)
-			if statusInfo == cres.NotExist {
-				err = fmt.Errorf("Not Found %s", driverIID.SystemId)
-			}
-			if err != nil {
-				if checkNotFoundError(err) {
-					statusInfo = cres.NotExist
-					break
-				}
-				cblog.Error(err)
-				return nil, err
-			}
-
-			if statusInfo == cres.Creating || statusInfo == cres.Running || statusInfo == cres.Suspending || statusInfo == cres.Suspended ||
-				statusInfo == cres.Resuming || statusInfo == cres.Rebooting || statusInfo == cres.Terminating || statusInfo == cres.Terminated ||
-				statusInfo == cres.NotExist || statusInfo == cres.Failed {
-				break
-			}
-
-			if !waiter.Wait() {
-				return nil, fmt.Errorf("Unable to provide current VM status for VM '%s'. Timeout after %v seconds", iidInfo.NameId, waiter.Timeout)
-			}
+	for idx, iidInfo := range iidInfoList {
+		if errList[idx] != nil {
+			return nil, errList[idx]
 		}
-
-		infoList2 = append(infoList2, &cres.VMStatusInfo{IId: getUserIID(cres.IID{NameId: iidInfo.NameId, SystemId: iidInfo.SystemId}), VmStatus: statusInfo})
+		infoList2 = append(infoList2, &cres.VMStatusInfo{IId: getUserIID(cres.IID{NameId: iidInfo.NameId, SystemId: iidInfo.SystemId}), VmStatus: statusList[idx]})
 	}
 
 	return infoList2, nil
+}
+
+// getVMStatusWithWait returns the CSP status of a VM.
+// While the CSP reports a transient (undefined) status, it retries every 3 seconds for up to 60 seconds.
+func getVMStatusWithWait(connectionName string, iidInfo *VMIIDInfo) (cres.VMStatus, error) {
+
+	/* temporarily unlock
+	   vmSPLock.RLock(connectionName, iidInfo.IId.NameId)
+	*/
+
+	// 2. get CSP:VMStatus(SystemId)
+	var statusInfo cres.VMStatus
+	driverIID := getDriverIID(cres.IID{NameId: iidInfo.NameId, SystemId: iidInfo.SystemId})
+
+	// need to wait for https://github.com/cloud-barista/cb-spider/pull/1244#issuecomment-2253741979
+	waiter := NewWaiter(3, 60) // 3 seconds sleep, 60 seconds timeout
+
+	for {
+		cldConn, err := ccm.GetZoneLevelCloudConnection(connectionName, iidInfo.ZoneId)
+		if err != nil {
+			cblog.Error(err)
+			return "", err
+		}
+
+		handler, err := cldConn.CreateVMHandler()
+		if err != nil {
+			cblog.Error(err)
+			return "", err
+		}
+
+		statusInfo, err = callDriver("GetVMStatus("+iidInfo.NameId+")", func() (cres.VMStatus, error) { return handler.GetVMStatus(driverIID) })
+		if statusInfo == cres.NotExist {
+			err = fmt.Errorf("Not Found %s", driverIID.SystemId)
+		}
+		if err != nil {
+			if checkNotFoundError(err) {
+				return cres.NotExist, nil
+			}
+			cblog.Error(err)
+			return "", err
+		}
+
+		if statusInfo == cres.Creating || statusInfo == cres.Running || statusInfo == cres.Suspending || statusInfo == cres.Suspended ||
+			statusInfo == cres.Resuming || statusInfo == cres.Rebooting || statusInfo == cres.Terminating || statusInfo == cres.Terminated ||
+			statusInfo == cres.NotExist || statusInfo == cres.Failed {
+			return statusInfo, nil
+		}
+
+		if !waiter.Wait() {
+			return "", fmt.Errorf("Unable to provide current VM status for VM '%s'. Timeout after %v seconds", iidInfo.NameId, waiter.Timeout)
+		}
+	}
 }
 
 // (1) get IID(NameId)
@@ -2312,6 +2367,11 @@ func DeleteVM(connectionName string, rsType string, nameID string, force string)
 		return false, "", err
 	}
 
+	// Taken before vmSPLock (same order as the VM-level PublicIP APIs): an in-flight
+	// AssignVMDefaultPublicIP finishes before this VM and its auto-created PublicIP are deleted.
+	vmPublicIPSPLock.Lock(connectionName, nameID)
+	defer vmPublicIPSPLock.Unlock(connectionName, nameID)
+
 	vmSPLock.Lock(connectionName, nameID)
 	defer vmSPLock.Unlock(connectionName, nameID)
 
@@ -2392,39 +2452,47 @@ func DeleteVM(connectionName string, rsType string, nameID string, force string)
 	// Check Sync Called
 	waiter := NewWaiter(15, 600) // (sleep, timeout)
 
+	// The VM is deleted only when the CSP reports it as not found, NotExist or Terminated.
+	// Any other error, even with status Failed, does not mean the VM is gone.
+	var lastErr error
 	for {
 		status, err := handler.(cres.VMHandler).GetVMStatus(driverIId)
-		if status == cres.NotExist { // alibaba returns NotExist with err==nil
-			err = fmt.Errorf("Not Found %s", driverIId.SystemId)
+		if status == cres.NotExist { // e.g. alibaba and tencent return NotExist with err==nil
+			break
 		}
 		if err != nil {
 			if checkNotFoundError(err) { // VM can be deleted after terminate.
 				break
 			}
-			if status == cres.Failed { // tencent returns Failed with "Not Found Status error msg" in Korean
-				break
-			}
 			cblog.Error(err)
-			if force != "true" {
-				callInfo.ErrorMSG = err.Error()
-				callogger.Info(call.String(callInfo))
-				return false, status, err
-			} else {
+			if force == "true" {
 				break
 			}
-		}
-		if status == cres.Terminated {
-			vmStatus = status
-			break
+			// The error may be temporary (e.g. throttling): keep polling until the timeout.
+			lastErr = err
+		} else {
+			lastErr = nil
+			if status == cres.Terminated {
+				vmStatus = status
+				break
+			}
 		}
 
 		if !waiter.Wait() {
 			err := fmt.Errorf("[%s] Failed to terminate VM %s. (Timeout=%v)", connectionName, driverIId.NameId, waiter.Timeout)
+			if lastErr != nil {
+				err = fmt.Errorf("%v: last status check error: %w", err, lastErr)
+			}
 			if force != "true" {
 				callInfo.ErrorMSG = err.Error()
 				callogger.Info(call.String(callInfo))
 				return false, status, err
 			}
+			// force: stop waiting and go on to delete the metadata.
+			// Without this break the loop never ends: after the timeout, Wait() returns
+			// false at once without sleeping, so GetVMStatus would be called without pause.
+			cblog.Error(err)
+			break
 		}
 	} // end of for
 
@@ -2439,6 +2507,9 @@ func DeleteVM(connectionName string, rsType string, nameID string, force string)
 			return false, "", err
 		}
 	}
+
+	// (4) delete the PublicIPs Spider auto-created for this VM (user-created ones are kept)
+	deleteAutoCreatedPublicIPs(iidInfo.ConnectionName, iidInfo.NameId)
 
 	if os.Getenv("CALL_COUNT") != "" {
 		totalCalls := awsprofile.GetCallCount()

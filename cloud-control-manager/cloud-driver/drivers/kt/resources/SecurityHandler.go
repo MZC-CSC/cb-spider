@@ -174,11 +174,9 @@ func (securityHandler *KTVpcSecurityHandler) CreateSecurity(securityReqInfo irs.
 			{Key: "CreateTime", Value: currentTime},
 		},
 	}
-	// spew.Dump(newSGInfo)
 
 	hashFileName := base64.StdEncoding.EncodeToString([]byte(securityReqInfo.IId.NameId))
 	cblogger.Infof("# S/G NameId : " + securityReqInfo.IId.NameId)
-	// cblogger.Infof("# Hashed FileName : " + hashFileName + ".json")
 
 	file, _ := json.MarshalIndent(newSGInfo, "", " ")
 	writeErr := os.WriteFile(sgFilePath+hashFileName+".json", file, 0644)
@@ -253,7 +251,6 @@ func (securityHandler *KTVpcSecurityHandler) GetSecurity(securityIID irs.IID) (i
 			SecurityRules: &[]irs.SecurityRuleInfo{},
 		}, nil
 	}
-	// cblogger.Infof("Succeeded in Finding and Opening the S/G file: " + sgFileName)
 
 	var sg SecurityGroup
 	defer jsonFile.Close()
@@ -263,7 +260,6 @@ func (securityHandler *KTVpcSecurityHandler) GetSecurity(securityIID irs.IID) (i
 		return irs.SecurityInfo{}, readErr
 	}
 	json.Unmarshal(byteValue, &sg)
-	// spew.Dump(sg)
 
 	securityGroupInfo, mapError := securityHandler.mappingSecurityInfo(sg)
 	if mapError != nil {
@@ -279,7 +275,6 @@ func (securityHandler *KTVpcSecurityHandler) ListSecurity() ([]*irs.SecurityInfo
 
 	var securityIID irs.IID
 	var securityGroupList []*irs.SecurityInfo
-	// var sg SecurityGroup
 
 	if strings.EqualFold(securityHandler.RegionInfo.Zone, "") {
 		newErr := fmt.Errorf("Invalid Region Info!!")
@@ -317,7 +312,6 @@ func (securityHandler *KTVpcSecurityHandler) ListSecurity() ([]*irs.SecurityInfo
 			return nil, baseErr
 		}
 		sgFileName := string(decString)
-		// sgFileName := filePath + file.Name()
 
 		securityIID.SystemId = sgFileName
 		cblogger.Infof("# S/G Group Name : " + securityIID.SystemId)
@@ -377,7 +371,6 @@ func (securityHandler *KTVpcSecurityHandler) DeleteSecurity(securityIID irs.IID)
 
 	hashFileName := base64.StdEncoding.EncodeToString([]byte(securityIID.NameId))
 	sgFileName := sgFilePath + hashFileName + ".json"
-	// cblogger.Infof("S/G file to Delete : [%s]", sgFileName)
 
 	// Remove the S/G file on the Local machine
 	delErr := os.Remove(sgFileName)
@@ -988,7 +981,13 @@ func (securityHandler *KTVpcSecurityHandler) RemoveRules(sgIID irs.IID, security
 	}
 
 	if len(vmIDs) == 0 {
+		// no KT firewall/port-forwarding rules to remove, but the SG file still has to be updated
+		// (it used to return here, so the rules stayed in the SG; AddRules updates the file in this case)
 		cblogger.Infof("No running VMs currently attached to Security Group [%s].", sgIID.SystemId)
+		if err := securityHandler.removeRulesFromSGFile(sgIID, rulesToDelete); err != nil {
+			loggingError(callLogInfo, err)
+			return false, err
+		}
 		return true, nil
 	}
 
@@ -1147,27 +1146,40 @@ func (securityHandler *KTVpcSecurityHandler) RemoveRules(sgIID irs.IID, security
 		}
 	}
 
-	// Best-effort update local cache
+	if err := securityHandler.removeRulesFromSGFile(sgIID, rulesToDelete); err != nil {
+		loggingError(callLogInfo, err)
+		return false, err
+	}
+	return true, nil
+}
+
+// removeRulesFromSGFile removes the rules from the stored SG file, which is the source of the SG's rules.
+func (securityHandler *KTVpcSecurityHandler) removeRulesFromSGFile(sgIID irs.IID, rulesToDelete []irs.SecurityRuleInfo) error {
 	sgInfo, err := securityHandler.GetSecurity(sgIID)
-	if err == nil && sgInfo.SecurityRules != nil {
-		var remainingRules []irs.SecurityRuleInfo
-		for _, curRule := range *sgInfo.SecurityRules {
-			toDelete := false
-			for _, reqRule := range rulesToDelete {
-				if isSameSecurityRule(curRule, reqRule) {
-					toDelete = true
-					break
-				}
-			}
-			if !toDelete {
-				remainingRules = append(remainingRules, curRule)
+	if err != nil {
+		return fmt.Errorf("failed to get the Security Group [%s] to update its rules: %w", sgIID.SystemId, err)
+	}
+	if sgInfo.SecurityRules == nil {
+		return nil
+	}
+	var remainingRules []irs.SecurityRuleInfo
+	for _, curRule := range *sgInfo.SecurityRules {
+		toDelete := false
+		for _, reqRule := range rulesToDelete {
+			if isSameSecurityRule(curRule, reqRule) {
+				toDelete = true
+				break
 			}
 		}
-		sgInfo.SecurityRules = &remainingRules
-		_ = securityHandler.writeSGFile(sgInfo)
+		if !toDelete {
+			remainingRules = append(remainingRules, curRule)
+		}
 	}
-
-	return true, nil
+	sgInfo.SecurityRules = &remainingRules
+	if err := securityHandler.writeSGFile(sgInfo); err != nil {
+		return fmt.Errorf("failed to update the rules of the Security Group [%s]: %w", sgIID.SystemId, err)
+	}
+	return nil
 }
 
 func (securityHandler *KTVpcSecurityHandler) mappingSecurityInfo(sg SecurityGroup) (irs.SecurityInfo, error) {

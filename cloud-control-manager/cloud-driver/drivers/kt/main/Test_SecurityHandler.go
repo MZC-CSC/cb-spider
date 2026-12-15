@@ -1,3 +1,5 @@
+//go:build ignore
+
 // The CB-Spider is a sub-Framework of the Cloud-Barista Multi-Cloud Project.
 // The CB-Spider Mission is to connect all the clouds with a single interface.
 //
@@ -10,6 +12,7 @@
 package main
 
 import (
+	_ "github.com/cloud-barista/cb-spider/cloud-control-manager/cloud-driver/drivers/kt/resources/info_manager/infostore-store" // registers the MetaDB-backed KT Cloud info store
 	"os"
 	"errors"
 	"fmt"
@@ -83,7 +86,6 @@ func handleSecurity() {
 					cblogger.Error("Failed to Get S/G list : ", err)
 				} else {
 					cblogger.Info("S/G list retrieval result : ")
-					//cblogger.Info(result)
 					spew.Dump(result)
 
 					cblogger.Infof("=========== Count of S/G list : [%d] ================", len(result))
@@ -337,7 +339,7 @@ func handleSecurity() {
 					// },
 
 
-					// // All traffic 허용 rule
+					// allow all traffic
 					{
 						Direction:  "inbound",
 						IPProtocol: "ALL",
@@ -400,14 +402,13 @@ func main() {
 	handleSecurity()
 }
 
-//handlerType : resources폴더의 xxxHandler.go에서 Handler이전까지의 문자열
-//(예) ImageHandler.go -> "Image"
+// handlerType : the part of the file name before "Handler" in resources/xxxHandler.go
+// (e.g.) ImageHandler.go -> "Image"
 func getResourceHandler(handlerType string) (interface{}, error) {
 	var cloudDriver idrv.CloudDriver
 	cloudDriver = new(ktvpcdrv.KTCloudVpcDriver)
 
 	config := readConfigFile()
-	// spew.Dump(config)
 
 	connectionInfo := idrv.ConnectionInfo{
 		CredentialInfo: idrv.CredentialInfo{

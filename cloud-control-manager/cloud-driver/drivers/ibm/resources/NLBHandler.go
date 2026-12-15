@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"reflect"
 	"strconv"
@@ -50,7 +51,11 @@ func (nlbHandler *IbmNLBHandler) CreateNLB(nlbReqInfo irs.NLBInfo) (irs.NLBInfo,
 	start := call.Start()
 	rawNLB, err := nlbHandler.createNLB(nlbReqInfo)
 	if err != nil {
-		_, _ = nlbHandler.cleanerNLB(nlbReqInfo.IId)
+		// Roll back what this call made, but never an NLB that existed before it:
+		// cleanerNLB deletes by name, so it would delete that NLB and its security group.
+		if !errors.Is(err, errNLBAlreadyExists) {
+			_, _ = nlbHandler.cleanerNLB(nlbReqInfo.IId)
+		}
 		createErr := errors.New(fmt.Sprintf("Failed to Create NLB. err = %s", err.Error()))
 		cblogger.Error(createErr.Error())
 		LoggingError(hiscallInfo, createErr)
@@ -100,33 +105,38 @@ func (nlbHandler *IbmNLBHandler) ListNLB() ([]*irs.NLBInfo, error) {
 		return nil, getErr
 	}
 
-	nlbInfoList := make([]*irs.NLBInfo, len(*nlbList))
+	// A load balancer that cannot be read (e.g. one another service is still
+	// provisioning) is logged and left out, so it does not fail the whole list.
+	infos := make([]*irs.NLBInfo, len(*nlbList))
 
 	var wait sync.WaitGroup
 	wait.Add(len(*nlbList))
-	var errList []string
 
 	for i, nlb := range *nlbList {
 		go func() {
 			defer wait.Done()
 			info, getErr := nlbHandler.setterNLB(nlb)
 			if getErr != nil {
-				cblogger.Error(getErr.Error())
+				name := ""
+				if nlb.Name != nil {
+					name = *nlb.Name
+				}
+				getErr = fmt.Errorf("failed to get NLB %s, skipping it: %v", name, getErr)
+				cblogger.Warn(getErr.Error())
 				LoggingError(hiscallInfo, getErr)
-				errList = append(errList, getErr.Error())
+				return
 			}
-			nlbInfoList[i] = info
+			infos[i] = info
 		}()
 	}
 	wait.Wait()
 	LoggingInfo(hiscallInfo, start)
 
-	if len(errList) > 0 {
-		errList = append([]string{"Failed to List NLB. err = "}, errList...)
-		getErr := errors.New(fmt.Sprintf("Failed to List NLB. err = %s", strings.Join(errList, "\n\t")))
-		cblogger.Error(getErr.Error())
-		LoggingError(hiscallInfo, getErr)
-		return nil, getErr
+	nlbInfoList := make([]*irs.NLBInfo, 0, len(infos))
+	for _, info := range infos {
+		if info != nil {
+			nlbInfoList = append(nlbInfoList, info)
+		}
 	}
 
 	return nlbInfoList, nil
@@ -373,7 +383,7 @@ func (nlbHandler *IbmNLBHandler) ChangeVMGroupInfo(nlbIID irs.IID, vmGroup irs.V
 		return irs.VMGroupInfo{}, changeErr
 	}
 
-	// 변경시만 업데이트 하도록
+	// Update only when changed
 	if !strings.EqualFold(vmGroup.Port, strconv.Itoa(vmGroupPort)) {
 		memberPort, err := strconv.Atoi(vmGroup.Port)
 		if err != nil {
@@ -913,7 +923,7 @@ func (nlbHandler *IbmNLBHandler) setterNLB(nlb vpcv1.LoadBalancer) (*irs.NLBInfo
 		SearchService:  nlbHandler.SearchService,
 	}
 
-	tags, err := tagHandler.ListTag(irs.NLB, irs.IID{SystemId: *nlb.ID})
+	tags, err := listTagWithKnownCRN(&tagHandler, irs.NLB, irs.IID{SystemId: *nlb.ID}, nlb.CRN) // CRN is in hand: skips re-reading the resource
 	if err != nil {
 		cblogger.Warn("Failed to get tags of the NLB (" + *nlb.Name + "). err = " + err.Error())
 	}
@@ -972,7 +982,7 @@ func (nlbHandler *IbmNLBHandler) getVPCIID(nlb vpcv1.LoadBalancer) (irs.IID, err
 
 	getSubnetOptions := vpcv1.GetSubnetOptions{}
 	getSubnetOptions.SetID(*cbOnlyOneSubnet.ID)
-	// TODO : VPC 정보 GET
+	// TODO : GET the VPC info
 	rawSubnet, _, err := nlbHandler.VpcService.GetSubnetWithContext(nlbHandler.Ctx, &getSubnetOptions)
 	if err != nil {
 		return irs.IID{}, errors.New("not found Subnets")
@@ -1076,7 +1086,6 @@ func getCreateListenerOptions(nlbReqInfo irs.NLBInfo, poolName *string) ([]vpcv1
 }
 
 func (nlbHandler *IbmNLBHandler) getCreatePoolOptions(nlbReqInfo irs.NLBInfo) ([]vpcv1.LoadBalancerPoolPrototypeLoadBalancerContext, error) {
-	// memberOption := vpcv1.LoadBalancerPoolMemberTargetPrototype{}
 	var poolArray []vpcv1.LoadBalancerPoolPrototypeLoadBalancerContext
 
 	memberArrayOption, err := nlbHandler.convertCBVMGroupToIbmPoolMember(nlbReqInfo.VMGroup)
@@ -1259,13 +1268,16 @@ func (nlbHandler *IbmNLBHandler) getMatchedResourceIds(vmIIDs *[]irs.IID, vpcIID
 	return vms, subnetId, nil
 }
 
+// errNLBAlreadyExists is returned by createNLB when an NLB with the requested name already exists.
+var errNLBAlreadyExists = errors.New("already exist NLB")
+
 func (nlbHandler *IbmNLBHandler) createNLB(nlbReqInfo irs.NLBInfo) (vpcv1.LoadBalancer, error) {
 	exist, err := nlbHandler.existNLBByName(nlbReqInfo.IId.NameId)
 	if err != nil {
 		return vpcv1.LoadBalancer{}, err
 	}
 	if exist {
-		return vpcv1.LoadBalancer{}, errors.New(fmt.Sprintf("already exist NLB : %s", nlbReqInfo.IId.NameId))
+		return vpcv1.LoadBalancer{}, fmt.Errorf("%w : %s", errNLBAlreadyExists, nlbReqInfo.IId.NameId)
 	}
 
 	vms, subnetId, err := nlbHandler.getMatchedResourceIds(nlbReqInfo.VMGroup.VMs, nlbReqInfo.VpcIID)
@@ -1495,8 +1507,13 @@ func (nlbHandler *IbmNLBHandler) checkUpdatableNLB(nlbId string) (vpcv1.LoadBala
 	var updatableCheckNLB *vpcv1.LoadBalancer
 	var err error
 
+	// Wait up to 15 minutes (450 x 2s) for the "active" state. Provisioning a new IBM load balancer
+	// takes several minutes (about 7 minutes was measured in us-south), and the previous limit of
+	// 8 minutes was too close: on a timeout, CreateNLB deletes the NLB it was creating.
+	// After an update (listener, VM group, ...) the NLB becomes active much sooner, so this limit only
+	// matters for a new NLB.
 	curRetryCnt := 0
-	maxRetryCnt := 240
+	maxRetryCnt := 450
 	for {
 		updatableCheckNLB, _, err = nlbHandler.VpcService.GetLoadBalancerWithContext(nlbHandler.Ctx, &updatableCheckNLBOptions)
 		if err == nil && *updatableCheckNLB.ProvisioningStatus == "active" {
@@ -1505,7 +1522,7 @@ func (nlbHandler *IbmNLBHandler) checkUpdatableNLB(nlbId string) (vpcv1.LoadBala
 		time.Sleep(2 * time.Second)
 		curRetryCnt++
 		if curRetryCnt > maxRetryCnt {
-			return vpcv1.LoadBalancer{}, errors.New(fmt.Sprintf("Failed to Update NLB VMGroup. err = exceeded maximum retry count %d", maxRetryCnt))
+			return vpcv1.LoadBalancer{}, errors.New(fmt.Sprintf("Failed to wait for the NLB to become active. err = exceeded maximum retry count %d (%d seconds)", maxRetryCnt, maxRetryCnt*2))
 		}
 	}
 }
@@ -1553,24 +1570,32 @@ func (nlbHandler *IbmNLBHandler) cleanerNLB(nlbIID irs.IID) (bool, error) {
 		SearchService:  nlbHandler.SearchService,
 	}
 
-	exist, err := nlbHandler.existNLBByName(nlbIID.NameId)
-	if err != nil {
-		return false, err
-	}
-	if !exist {
-		return false, errors.New("not found nlb")
-	}
+	sgName := generateSGNameForNLB(nlbIID.NameId)
 
 	rawNLB, err := nlbHandler.getRawNLBByName(nlbIID.NameId)
 	if err != nil {
-		return false, err
+		if !isIbmNotFoundError(err) {
+			return false, err
+		}
+		// The NLB is already gone, e.g. an earlier delete that timed out has finished since.
+		// Its security group may still be left, so clean it up before reporting "not found".
+		// One attempt is enough: nothing is attached to it any more.
+		if sgErr := deleteNLBSecurityGroup(securityHandler, sgName, 1); sgErr != nil {
+			return false, fmt.Errorf("NLB %s is already deleted, but its security group could not be deleted: %w", nlbIID.NameId, sgErr)
+		}
+		return false, errors.New("not found nlb")
 	}
+
+	// A load balancer in delete_pending refuses another delete (409 load_balancer_delete_conflict),
+	// so only wait for the earlier delete to finish.
 	nlbId := *rawNLB.ID
-	nlbDeleteOption := vpcv1.DeleteLoadBalancerOptions{}
-	nlbDeleteOption.SetID(*rawNLB.ID)
-	_, err = nlbHandler.VpcService.DeleteLoadBalancerWithContext(nlbHandler.Ctx, &nlbDeleteOption)
-	if err != nil {
-		return false, err
+	if rawNLB.ProvisioningStatus == nil || *rawNLB.ProvisioningStatus != vpcv1.LoadBalancerProvisioningStatusDeletePendingConst {
+		nlbDeleteOption := vpcv1.DeleteLoadBalancerOptions{}
+		nlbDeleteOption.SetID(nlbId)
+		_, err = nlbHandler.VpcService.DeleteLoadBalancerWithContext(nlbHandler.Ctx, &nlbDeleteOption)
+		if err != nil {
+			return false, err
+		}
 	}
 	_, err = nlbHandler.waitDeletedNLB(nlbId)
 	if err != nil {
@@ -1580,62 +1605,75 @@ func (nlbHandler *IbmNLBHandler) cleanerNLB(nlbIID irs.IID) (bool, error) {
 	// Wait a bit more for IBM Cloud to fully release the security group from NLB
 	time.Sleep(5 * time.Second)
 
-	// Delete the security group created for this NLB with retry logic
-	// Total retry time: 200 retries * 3 seconds = 600 seconds (10 minutes)
-	sgName := generateSGNameForNLB(nlbIID.NameId)
-	maxRetries := 200
-	retryInterval := 3 * time.Second
-
-	for i := 0; i < maxRetries; i++ {
-		_, err = securityHandler.DeleteSecurity(irs.IID{
-			NameId: sgName,
-		})
-		if err == nil {
-			cblogger.Infof("Successfully deleted security group %s for NLB %s", sgName, nlbIID.NameId)
-			break
-		}
-
-		// If it's the last retry, return the error
-		if i == maxRetries-1 {
-			delErr := errors.New(fmt.Sprintf("Failed to delete security group %s for NLB %s after %d retries (%.0f minutes). err = %s",
-				sgName, nlbIID.NameId, maxRetries, retryInterval.Seconds()*float64(maxRetries)/60, err.Error()))
-			cblogger.Error(delErr.Error())
-			return false, delErr
-		}
-
-		// Wait before retrying
-		if i%10 == 0 && i > 0 {
-			cblogger.Infof("Retrying security group deletion (%d/%d) for %s - elapsed: %.1f minutes",
-				i+1, maxRetries, sgName, retryInterval.Seconds()*float64(i)/60)
-		}
-		time.Sleep(retryInterval)
+	// Delete the security group created for this NLB. IBM may still report it as associated
+	// with the deleted load balancer for a while, so retry up to 200 * 3s = 10 minutes.
+	if err = deleteNLBSecurityGroup(securityHandler, sgName, 200); err != nil {
+		delErr := fmt.Errorf("failed to delete security group %s for NLB %s: %w", sgName, nlbIID.NameId, err)
+		cblogger.Error(delErr.Error())
+		return false, delErr
 	}
 
 	return true, nil
 }
 
+// deleteNLBSecurityGroup deletes the security group made for an NLB. A missing security group
+// counts as deleted. It retries, up to maxTries times, only while IBM still reports the security
+// group as associated with a resource; any other error ends it right away.
+func deleteNLBSecurityGroup(securityHandler IbmSecurityHandler, sgName string, maxTries int) error {
+	const retryInterval = 3 * time.Second
+	for i := 1; ; i++ {
+		_, err := securityHandler.DeleteSecurity(irs.IID{NameId: sgName})
+		if err == nil {
+			cblogger.Infof("Successfully deleted security group %s", sgName)
+			return nil
+		}
+		if isIbmNotFoundError(err) {
+			cblogger.Infof("Security group %s is already deleted", sgName)
+			return nil
+		}
+		// e.g. 409 conflict_field: "This security group is still associated to one or more
+		// network interfaces and load balancers. ..."
+		if !strings.Contains(strings.ToLower(err.Error()), "still associated") || i >= maxTries {
+			return err
+		}
+		if i%10 == 0 {
+			cblogger.Infof("Retrying security group deletion (%d/%d) for %s", i, maxTries, sgName)
+		}
+		time.Sleep(retryInterval)
+	}
+}
+
+// isIbmNotFoundError reports whether err says that an IBM VPC resource does not exist, e.g.
+// "not found SecurityGroup ...", "Security group not found" or
+// "The load balancer with ID '...' cannot be found."
+func isIbmNotFoundError(err error) bool {
+	msg := strings.ToLower(strings.ReplaceAll(err.Error(), " ", ""))
+	return strings.Contains(msg, "notfound") || strings.Contains(msg, "cannotbefound")
+}
+
+// waitDeletedNLB waits until the load balancer is gone (404). It reads only this load balancer,
+// and gives up at once if IBM reports it as failed.
 func (nlbHandler *IbmNLBHandler) waitDeletedNLB(nlbId string) (bool, error) {
-	curRetryCnt := 0
-	maxRetryCnt := 240
-	for {
-		curRetryCnt++
-		list, err := nlbHandler.getRawNLBList()
+	const maxRetryCnt = 120
+	const retryInterval = 5 * time.Second // 120 * 5s = 10 minutes
+	for curRetryCnt := 1; ; curRetryCnt++ {
+		rawNLB, res, err := nlbHandler.VpcService.GetLoadBalancerWithContext(nlbHandler.Ctx, &vpcv1.GetLoadBalancerOptions{
+			ID: core.StringPtr(nlbId),
+		})
 		if err != nil {
+			if res != nil && res.StatusCode == http.StatusNotFound {
+				return true, nil
+			}
 			return false, err
 		}
-		exist := false
-		for _, rawNLb := range *list {
-			if *rawNLb.ID == nlbId {
-				exist = true
-			}
+		if rawNLB.ProvisioningStatus != nil && *rawNLB.ProvisioningStatus == vpcv1.LoadBalancerProvisioningStatusFailedConst {
+			return false, fmt.Errorf("failed to delete NLB %s: its provisioning status is '%s'", nlbId, *rawNLB.ProvisioningStatus)
 		}
-		if !exist {
-			return true, nil
+		if curRetryCnt >= maxRetryCnt {
+			return false, fmt.Errorf("failed to delete NLB %s: it still exists after %d checks (%v), last provisioning status '%s'",
+				nlbId, maxRetryCnt, maxRetryCnt*retryInterval, core.StringNilMapper(rawNLB.ProvisioningStatus))
 		}
-		time.Sleep(2 * time.Second)
-		if curRetryCnt > maxRetryCnt {
-			return false, errors.New(fmt.Sprintf("failed to create NLB, exceeded maximum retry count %d", maxRetryCnt))
-		}
+		time.Sleep(retryInterval)
 	}
 }
 
@@ -1655,11 +1693,15 @@ func (nlbHandler *IbmNLBHandler) getHealthInfoByMembers(members []vpcv1.LoadBala
 			instanceOptions.SetID(*memberTarget.ID)
 			rawVM, _, err := nlbHandler.VpcService.GetInstance(instanceOptions)
 			if err != nil {
-				return irs.HealthInfo{}, err
-			}
-			vmIIDs[i] = irs.IID{
-				NameId:   *rawVM.Name,
-				SystemId: *rawVM.ID,
+				// The member VM can be gone while still registered in the pool (e.g. just deleted):
+				// keep its ID instead of failing the whole NLB query.
+				cblogger.Infof("Failed to get the member VM [%s] of the NLB, so its ID is used : %v", *memberTarget.ID, err)
+				vmIIDs[i] = irs.IID{NameId: *memberTarget.ID, SystemId: *memberTarget.ID}
+			} else {
+				vmIIDs[i] = irs.IID{
+					NameId:   *rawVM.Name,
+					SystemId: *rawVM.ID,
+				}
 			}
 		} else if memberTarget.Address != nil {
 			if allVMS == nil {
@@ -1677,7 +1719,7 @@ func (nlbHandler *IbmNLBHandler) getHealthInfoByMembers(members []vpcv1.LoadBala
 				}
 			}
 		}
-		if checkVmGroupHealth(*member.Health) {
+		if member.Health != nil && checkVmGroupHealth(*member.Health) {
 			healthyVMs = append(healthyVMs, vmIIDs[i])
 		} else {
 			unHealthyVMs = append(unHealthyVMs, vmIIDs[i])
@@ -1731,11 +1773,15 @@ func (nlbHandler *IbmNLBHandler) getAllVMIIDsByMembers(members []vpcv1.LoadBalan
 			instanceOptions.SetID(*memberTarget.ID)
 			rawVM, _, err := nlbHandler.VpcService.GetInstance(instanceOptions)
 			if err != nil {
-				return nil, err
-			}
-			vmIIDs[i] = irs.IID{
-				NameId:   *rawVM.Name,
-				SystemId: *rawVM.ID,
+				// The member VM can be gone while still registered in the pool (e.g. just deleted):
+				// keep its ID instead of failing the whole NLB query.
+				cblogger.Infof("Failed to get the member VM [%s] of the NLB, so its ID is used : %v", *memberTarget.ID, err)
+				vmIIDs[i] = irs.IID{NameId: *memberTarget.ID, SystemId: *memberTarget.ID}
+			} else {
+				vmIIDs[i] = irs.IID{
+					NameId:   *rawVM.Name,
+					SystemId: *rawVM.ID,
+				}
 			}
 		} else if memberTarget.Address != nil {
 			if allVMS == nil {

@@ -42,7 +42,6 @@ func (vpcHandler *OpenStackVPCHandler) setterVPC(nvpc NetworkWithExt) *irs.VPCIn
 		tags = append(tags, tagsToKeyValue(tag))
 	}
 
-	// VPC 정보 맵핑
 	vpcInfo := irs.VPCInfo{
 		IId: irs.IID{
 			NameId:   nvpc.Name,
@@ -64,7 +63,6 @@ func (vpcHandler *OpenStackVPCHandler) setterVPC(nvpc NetworkWithExt) *irs.VPCIn
 
 	vpcInfo.KeyValueList = irs.StructToKeyValueList(nvpc)
 
-	// 서브넷 정보 조회
 	subnetInfoList := make([]irs.SubnetInfo, len(nvpc.Subnets))
 
 	for i, subnetId := range nvpc.Subnets {
@@ -581,7 +579,21 @@ func (vpcHandler *OpenStackVPCHandler) getRawRouter(vpcName string) (router rout
 	return routerList[0], nil
 }
 
-// cleanupNetworkPorts deletes non-VM ports remaining on a network to allow network deletion.
+// networkInfraPortOwners are the device owners of the network's own infrastructure ports,
+// which Spider may delete to allow a subnet/network deletion: DHCP ports and the OVN
+// metadata port (network:distributed). Router interfaces are detached separately.
+var networkInfraPortOwners = map[string]bool{
+	"network:dhcp":        true,
+	"network:distributed": true,
+}
+
+// cleanupNetworkPorts deletes the infrastructure ports (see networkInfraPortOwners) remaining
+// on a network to allow network deletion.
+//
+// Other ports are not deleted: they belong to resources that are still in use (e.g. a port
+// that Trove/Octavia created for an RDBMS/LB, whose device_owner may still be empty until
+// Nova binds it); deleting them would break those resources. Such ports make the network
+// delete fail with 409 NetworkInUse instead, which is the correct outcome.
 func (vpcHandler *OpenStackVPCHandler) cleanupNetworkPorts(networkID string) error {
 	portPages, err := ports.List(vpcHandler.NetworkClient, ports.ListOpts{NetworkID: networkID}).AllPages(context.TODO())
 	if err != nil {
@@ -592,8 +604,7 @@ func (vpcHandler *OpenStackVPCHandler) cleanupNetworkPorts(networkID string) err
 		return err
 	}
 	for _, p := range portList {
-		// Skip ports that are owned by compute (VMs) - should not exist at this point
-		if p.DeviceOwner == "compute:nova" || p.DeviceOwner == "compute:None" {
+		if !networkInfraPortOwners[p.DeviceOwner] {
 			continue
 		}
 		err = ports.Delete(context.TODO(), vpcHandler.NetworkClient, p.ID).ExtractErr()
@@ -604,8 +615,14 @@ func (vpcHandler *OpenStackVPCHandler) cleanupNetworkPorts(networkID string) err
 	return nil
 }
 
-// cleanupSubnetPorts deletes non-VM ports (e.g. DHCP) still holding an IP
-// allocation from the given subnet, which would otherwise block its deletion.
+// cleanupSubnetPorts deletes the infrastructure ports (see networkInfraPortOwners) still
+// holding an IP allocation from the given subnet, which would otherwise block its deletion.
+//
+// Other ports on the subnet are not deleted: they belong to resources that are still in use
+// (e.g. a port that Trove/Octavia pre-creates for an RDBMS/LB server, whose device_owner is
+// still empty until Nova binds it); deleting them breaks those resources (Trove: "Port id
+// ... could not be found"). Such ports make the subnet delete fail with 409 SubnetInUse
+// instead, which is the correct outcome. The router interface is detached by the caller.
 func (vpcHandler *OpenStackVPCHandler) cleanupSubnetPorts(networkID string, subnetID string) error {
 	portPages, err := ports.List(vpcHandler.NetworkClient, ports.ListOpts{NetworkID: networkID}).AllPages(context.TODO())
 	if err != nil {
@@ -616,8 +633,7 @@ func (vpcHandler *OpenStackVPCHandler) cleanupSubnetPorts(networkID string, subn
 		return err
 	}
 	for _, p := range portList {
-		// Skip ports that are owned by compute (VMs) - should not exist at this point
-		if p.DeviceOwner == "compute:nova" || p.DeviceOwner == "compute:None" {
+		if !networkInfraPortOwners[p.DeviceOwner] {
 			continue
 		}
 		for _, fixedIP := range p.FixedIPs {
@@ -682,13 +698,17 @@ func (vpcHandler *OpenStackVPCHandler) vpcCleaner(vpcIId irs.IID) error {
 			}
 		}
 		err = routers.Delete(context.TODO(), vpcHandler.NetworkClient, router.ID).ExtractErr()
-		if err != nil {
-			cblogger.Error("Failed to Delete Router with Id %s, err=%s", router.ID, err)
+		if err != nil && !isNotFoundErr(err) {
+			// Stop before deleting the network: once the network is gone, a retry
+			// of DeleteVPC can no longer find this router, which would be leaked.
+			cblogger.Error(fmt.Sprintf("Failed to Delete Router with Id %s, err=%s", router.ID, err))
+			return fmt.Errorf("failed to delete router %s: %w", router.ID, err)
 		}
 	}
 
-	// Clean up remaining ports on the network (e.g. network:distributed, network:dhcp)
-	// that may block network deletion. VM ports are already confirmed absent above.
+	// Clean up the remaining infrastructure ports on the network (network:dhcp,
+	// network:distributed) that may block network deletion. VM ports are already
+	// confirmed absent above; ports of other resources (e.g. Trove/Octavia) are kept.
 	err = vpcHandler.cleanupNetworkPorts(vpc.IId.SystemId)
 	if err != nil {
 		cblogger.Warn("Failed to cleanup remaining ports, proceeding with network delete: ", err)

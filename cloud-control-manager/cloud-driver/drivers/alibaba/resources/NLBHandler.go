@@ -58,7 +58,7 @@ const (
 /*
 https://www.alibabacloud.com/help/en/server-load-balancer/latest/createloadbalancer-2
 
-	같은이름의 NLB생성가능. ID가 다름.
+	An NLB with the same name can be created; the ID differs.
 */
 func (NLBHandler *AlibabaNLBHandler) CreateNLB(nlbReqInfo irs.NLBInfo) (nlbInfo irs.NLBInfo, err error) {
 	// validation Check
@@ -80,7 +80,7 @@ func (NLBHandler *AlibabaNLBHandler) CreateNLB(nlbReqInfo irs.NLBInfo) (nlbInfo 
 		ErrorMSG:     "",
 	}
 	callLogStart := call.Start()
-	// loadbalancer 생성
+	// create the loadbalancer
 
 	// add Listener + health checker
 
@@ -145,9 +145,13 @@ func (NLBHandler *AlibabaNLBHandler) CreateNLB(nlbReqInfo irs.NLBInfo) (nlbInfo 
 		if completed {
 			return
 		}
-		deleteRequest := slb.CreateDeleteLoadBalancerRequest()
-		deleteRequest.LoadBalancerId = response.LoadBalancerId
-		if _, delErr := NLBHandler.Client.DeleteLoadBalancer(deleteRequest); delErr != nil {
+		delErr := retryNLBCall(nlbRollbackDeleteAttempts, "DeleteLoadBalancer "+response.LoadBalancerId, func() error {
+			deleteRequest := slb.CreateDeleteLoadBalancerRequest()
+			deleteRequest.LoadBalancerId = response.LoadBalancerId
+			_, e := NLBHandler.Client.DeleteLoadBalancer(deleteRequest)
+			return e
+		})
+		if delErr != nil {
 			cblogger.Errorf("failed to roll back CLB %s: %v", response.LoadBalancerId, delErr)
 			callLogInfo.ErrorMSG = delErr.Error()
 			callogger.Info(call.String(callLogInfo))
@@ -166,18 +170,23 @@ func (NLBHandler *AlibabaNLBHandler) CreateNLB(nlbReqInfo irs.NLBInfo) (nlbInfo 
 	if err != nil {
 		return irs.NLBInfo{}, err
 	}
-	// Listener 생성 후에는 start를 시켜줘야 Active가 됨. 안하면 Inactive상태
+	// A created listener is Inactive until it is started
 	cblogger.Debug(nlbListener)
 
 	////// add VM Group /////
 	nlbVmGroup, err := NLBHandler.addBackendServer(nlbIID, nlbReqInfo)
-	//nlbVmGroup, err := NLBHandler.addVMGroupInfo(nlbIID, nlbReqInfo)// VServerGroup 으로 만들 때
 	if err != nil {
 		return irs.NLBInfo{}, err
 	}
 	cblogger.Debug(nlbVmGroup)
 
-	nlbInfo, err = NLBHandler.GetNLB(irs.IID{SystemId: response.LoadBalancerId})
+	// The CLB is already created, so retry the lookup before rolling it back:
+	// the error may be temporary, such as throttling.
+	err = retryNLBCall(nlbCreateGetAttempts, "GetNLB "+response.LoadBalancerId, func() error {
+		var getErr error
+		nlbInfo, getErr = NLBHandler.GetNLB(irs.IID{SystemId: response.LoadBalancerId})
+		return getErr
+	})
 	if err != nil {
 		return irs.NLBInfo{}, fmt.Errorf("failed to get CLB %s after creation: %w", response.LoadBalancerId, err)
 	}
@@ -187,7 +196,7 @@ func (NLBHandler *AlibabaNLBHandler) CreateNLB(nlbReqInfo irs.NLBInfo) (nlbInfo 
 }
 
 /*
-Load balancer 전체 목록 보기
+List all load balancers
 */
 func (NLBHandler *AlibabaNLBHandler) ListNLB() ([]*irs.NLBInfo, error) {
 
@@ -235,7 +244,7 @@ func (NLBHandler *AlibabaNLBHandler) ListNLB() ([]*irs.NLBInfo, error) {
 	callogger.Info(call.String(callLogInfo))
 
 	var nlbInfoList []*irs.NLBInfo
-	for _, curLB := range loadBalancers { // LB 목록 조회시 가져오는 값들이 많지 않음. 상세정보는 GetNL로로
+	for _, curLB := range loadBalancers { // the list call returns little; details come from GetNLB
 		nlbInfo, nlbErr := NLBHandler.GetNLB(irs.IID{SystemId: curLB.LoadBalancerId})
 
 		if nlbErr != nil {
@@ -250,7 +259,6 @@ func (NLBHandler *AlibabaNLBHandler) GetNLB(nlbIID irs.IID) (irs.NLBInfo, error)
 	var nlbInfo irs.NLBInfo
 	vmGroup := irs.VMGroupInfo{}
 	healthChecker := irs.HealthCheckerInfo{}
-	//keyvalueList := []irs.KeyValue{}
 
 	request := slb.CreateDescribeLoadBalancerAttributeRequest()
 	request.LoadBalancerId = nlbIID.SystemId
@@ -271,9 +279,9 @@ func (NLBHandler *AlibabaNLBHandler) GetNLB(nlbIID irs.IID) (irs.NLBInfo, error)
 
 	nlbInfo.Scope = SCOPE_REGION
 
-	// Listener 는 여려개가능하나 CB-SP에서 1개로 fixed.
+	// Spider fixes the listener to one, although several are possible
 	listener := irs.ListenerInfo{}
-	listenerProtocolAndPortList := lbAttributeResponse.ListenerPortsAndProtocol.ListenerPortAndProtocol // 이중으로 되어 있음.
+	listenerProtocolAndPortList := lbAttributeResponse.ListenerPortsAndProtocol.ListenerPortAndProtocol // nested structure
 	cblogger.Debug("listenerProtocolAndPortList")
 	cblogger.Debug(listenerProtocolAndPortList)
 	for _, listenerProtocolAndPort := range listenerProtocolAndPortList {
@@ -284,12 +292,11 @@ func (NLBHandler *AlibabaNLBHandler) GetNLB(nlbIID irs.IID) (irs.NLBInfo, error)
 		//DNSName		string	// Optional, Auto Generated and attached
 		listener.CspID = lbAttributeResponse.ResourceGroupId
 		//KeyValueList []KeyValue
-		//listener.KeyValueList = irs.StructToKeyValueList(listenerProtocolAndPort) // nlbInfo의 keyvalue에 있는 내용이므로 추가하지 않음
 		break
 	}
 	nlbInfo.Listener = listener
 
-	// tag있으면 추가
+	// add tags if any
 	tagList := []irs.KeyValue{}
 
 	for _, aliTag := range lbAttributeResponse.Tags.Tag {
@@ -301,7 +308,7 @@ func (NLBHandler *AlibabaNLBHandler) GetNLB(nlbIID irs.IID) (irs.NLBInfo, error)
 	}
 	nlbInfo.TagList = tagList
 
-	// 상세 listener 추가 정보 : listener가 여려개면 for문 안으로 넣어야 함. protocol에 따라 가져오는 상세정보가 다름
+	// Detailed listener info: move into the loop if there are several listeners; the detail differs by protocol
 	if strings.EqualFold(listener.Protocol, ListenerProtocol_TCP) {
 		responseNlbInfo, err := NLBHandler.describeLoadBalancerTcpListenerAttribute(nlbIID, listener)
 		if err != nil {
@@ -343,14 +350,14 @@ func (NLBHandler *AlibabaNLBHandler) GetNLB(nlbIID irs.IID) (irs.NLBInfo, error)
 
 	createdTime, _ := time.Parse(
 		time.RFC3339,
-		lbAttributeResponse.CreateTime) // RFC3339형태이므로 해당 시간으로 다시 생성. "CreateTime": "2022-07-05T07:54:37Z",
+		lbAttributeResponse.CreateTime) // RFC3339 format, e.g. "2022-07-05T07:54:37Z"
 	nlbInfo.CreatedTime = createdTime
 	nlbInfo.KeyValueList = irs.StructToKeyValueList(lbAttributeResponse)
 	return nlbInfo, nil
 }
 
 /*
-NLB 삭제
+Delete NLB
 After you delete an SLB instance, the listeners and tags added to the SLB instance are deleted.
 */
 func (NLBHandler *AlibabaNLBHandler) DeleteNLB(nlbIID irs.IID) (bool, error) {
@@ -364,17 +371,33 @@ func (NLBHandler *AlibabaNLBHandler) DeleteNLB(nlbIID irs.IID) (bool, error) {
 		return false, err
 	}
 	cblogger.Debug(response)
+
+	// wait until the CLB is gone, so that a VSwitch or VPC delete right after this call is not
+	// rejected while the CLB still holds its address in the VSwitch
+	err = waitUntil("NLB "+nlbIID.SystemId+" is deleted", nlbDeleteWaitTimeout, nlbDeleteWaitInterval, func() (bool, error) {
+		describeRequest := slb.CreateDescribeLoadBalancersRequest()
+		describeRequest.LoadBalancerId = nlbIID.SystemId
+		result, err := NLBHandler.Client.DescribeLoadBalancers(describeRequest)
+		if err != nil {
+			return false, err
+		}
+		return len(result.LoadBalancers.LoadBalancer) == 0, nil
+	})
+	if err != nil {
+		cblogger.Error(err)
+		return false, err
+	}
 	return true, nil
 }
 
 //------ Frontend Control
 
 /*
-Spider에서 원하는 listener의 변경은 protocol, ip, port 의 변경아나
-ALIBABA에서는 listener의 key 가 loadbalancerId, port 이므로 실제로 변경할 수 있는 parameter가 없음.
+Spider wants to change protocol, ip and port of a listener,
+but in Alibaba the listener key is loadbalancerId + port, so no parameter can be changed.
 
-수정 가능한 항목은 healthcheck 부분으로 현재버전에서는 error로 return
-향후 필요시 삭제 후 추가 하는 방법 고려.
+Only the healthcheck can be modified; this version returns an error.
+If needed, consider deleting and re-adding.
 */
 func (NLBHandler *AlibabaNLBHandler) ChangeListener(nlbIID irs.IID, listener irs.ListenerInfo) (irs.ListenerInfo, error) {
 	return irs.ListenerInfo{}, errors.New("ALIBABA_CANNOT_CHANGE_LISTENER")
@@ -386,8 +409,8 @@ func (NLBHandler *AlibabaNLBHandler) ChangeVMGroupInfo(nlbIID irs.IID, vmGroup i
 }
 
 /*
-loadBalancer에 VM추가
-vm만 추가
+Add VMs to the loadBalancer
+VMs only
 */
 func (NLBHandler *AlibabaNLBHandler) AddVMs(nlbIID irs.IID, vmIIDs *[]irs.IID) (irs.VMGroupInfo, error) {
 	nlbReqInfo := irs.NLBInfo{}
@@ -401,8 +424,8 @@ func (NLBHandler *AlibabaNLBHandler) AddVMs(nlbIID irs.IID, vmIIDs *[]irs.IID) (
 }
 
 /*
-loadBalancer에 VM제거
-vm만 제거
+Remove VMs from the loadBalancer
+VMs only
 */
 func (NLBHandler *AlibabaNLBHandler) RemoveVMs(nlbIID irs.IID, vmIIDs *[]irs.IID) (bool, error) {
 	nlbReqInfo := irs.NLBInfo{}
@@ -450,14 +473,14 @@ func (NLBHandler *AlibabaNLBHandler) GetVMGroupHealthInfo(nlbIID irs.IID) (irs.H
 }
 
 /*
-HealthChecker 의 정보가 실제로는 listener에 들어있음.
-따라서 nblId, port 에 해당하는 listener를 찾고
-nlbInfo에 모든정보를 set(lb ID, listener protocol,port, healthchecker info)하여 healthchecker정보를 수정
+The HealthChecker info actually lives in the listener.
+So find the listener for nlbId and port,
+set all info in nlbInfo (lb ID, listener protocol, port, healthchecker info) and modify the healthchecker info
 */
 func (NLBHandler *AlibabaNLBHandler) ChangeHealthCheckerInfo(nlbIID irs.IID, healthChecker irs.HealthCheckerInfo) (irs.HealthCheckerInfo, error) {
 	returnHealthChecker := irs.HealthCheckerInfo{}
 
-	// loadbalancer 조회
+	// get the loadbalancer
 	request := slb.CreateDescribeLoadBalancerAttributeRequest()
 	request.LoadBalancerId = nlbIID.SystemId
 
@@ -468,9 +491,9 @@ func (NLBHandler *AlibabaNLBHandler) ChangeHealthCheckerInfo(nlbIID irs.IID, hea
 	}
 	cblogger.Debug(lbAttributeResponse)
 
-	// listener 정보 추출
+	// extract the listener info
 	listener := irs.ListenerInfo{}
-	listenerProtocolAndPortList := lbAttributeResponse.ListenerPortsAndProtocol.ListenerPortAndProtocol // 이중으로 되어 있음.
+	listenerProtocolAndPortList := lbAttributeResponse.ListenerPortsAndProtocol.ListenerPortAndProtocol // nested structure
 	for _, listenerProtocolAndPort := range listenerProtocolAndPortList {
 		cblogger.Debug(listenerProtocolAndPort)
 		listener.Protocol = listenerProtocolAndPort.ListenerProtocol
@@ -479,13 +502,13 @@ func (NLBHandler *AlibabaNLBHandler) ChangeHealthCheckerInfo(nlbIID irs.IID, hea
 		break
 	}
 
-	// health checker 수정할 정보 set
+	// set the healthchecker info to modify
 	nlbReqInfo := irs.NLBInfo{}
 	nlbReqInfo.IId = nlbIID
 	nlbReqInfo.Listener = listener
 	nlbReqInfo.HealthChecker = healthChecker
 
-	// listener 안의 healthchecker 정보 수정
+	// modify the healthchecker info in the listener
 	if strings.EqualFold(listener.Protocol, ListenerProtocol_TCP) {
 		responseHealthChecker, err := NLBHandler.modifyLoadBalancerTcpHealthChecker(nlbIID, nlbReqInfo)
 		if err != nil {
@@ -508,16 +531,15 @@ func (NLBHandler *AlibabaNLBHandler) ChangeHealthCheckerInfo(nlbIID irs.IID, hea
 
 //////////
 /*
-//리스너는 Client의 요청 및 입력 스트림을 수신하여 백엔드 영역의 VM그룹으로 전달한다.
-//	하나의 NLB는 하나의 리스너를 포함하며, 수신 프로토콜, IP 및 수신 포트로 구성된다.
-//	선택 가능한 수신 프로토콜은 TCP 및 UDP이며, IP는 CSP 또는 대상 Driver에서 자동 생성 및 관리된다.
-//	수신 포트는 1-65535 범위의 값으로 설정이 가능하다.
-//※ 리스너 IP에 매핑 되는 DNS-Name 지원: 추후 고려
+//A listener receives client requests and input streams and forwards them to the VM group in the backend zone.
+//	One NLB has one listener, made of the listening protocol, IP and listening port.
+//	The protocol can be TCP or UDP; the IP is generated and managed by the CSP or the target driver.
+//	The listening port can be set in the range 1-65535.
+//Note: DNS-Name mapping for the listener IP is a future consideration
 //https://www.alibabacloud.com/help/en/server-load-balancer/latest/createloadbalancertcplistener
 
 Newly created listeners are in the stopped state. After a listener is created, you must call the StartLoadBalancerListener operation to start the listener. This way, the listener can forward network traffic.
 
-리스너를 생성하면 중단 상태임. startListener 호출하여 동작시켜야 함
 */
 func (NLBHandler *AlibabaNLBHandler) AddLoadBalancerListener(nlbIID irs.IID, nlbReqInfo irs.NLBInfo) (irs.ListenerInfo, error) {
 	listener := nlbReqInfo.Listener
@@ -557,9 +579,9 @@ func (NLBHandler *AlibabaNLBHandler) AddLoadBalancerListener(nlbIID irs.IID, nlb
 }
 
 /*
-중단된 Listener를 시작
-stop 상태인 경우에만 호출가능
-Listener를 생성하면 중단된 상태이므로 start를 시켜야 함.
+Start a stopped listener
+Callable only in the stopped state
+A created listener is stopped, so it must be started.
 */
 func (NLBHandler *AlibabaNLBHandler) startLoadBalancerListener(nlbIID irs.IID, nlbReqInfo irs.NLBInfo) (irs.ListenerInfo, error) {
 	listener := nlbReqInfo.Listener
@@ -599,10 +621,10 @@ func (NLBHandler *AlibabaNLBHandler) startLoadBalancerListener(nlbIID irs.IID, n
 }
 
 /*
-// Loadbalancer에서 사용할 TCP Listener 등록
+// Register a TCP listener for the loadbalancer
 
 	mandatory : loadBalancerId, Bandwidth, ListenerPort, RegionID
-	BackendServerport : vm 추가방식은 필수. vServer Group 방식은 해당 VServerGroupId set
+	BackendServerport: required when adding VMs; for a vServer Group, set its VServerGroupId
 */
 func (NLBHandler *AlibabaNLBHandler) addLoadBalancerTcpListener(nlbIID irs.IID, nlbReqInfo irs.NLBInfo) (irs.ListenerInfo, error) {
 	listener := nlbReqInfo.Listener
@@ -616,7 +638,7 @@ func (NLBHandler *AlibabaNLBHandler) addLoadBalancerTcpListener(nlbIID irs.IID, 
 	listenerRequest.LoadBalancerId = nlbIID.SystemId
 	listenerRequest.Bandwidth = requests.NewInteger(-1) //For a pay-by-data-transfer Internet-facing Classic Load Balancer (CLB) instance, set the value to -1. This indicates that the maximum bandwidth value is unlimited.
 	listenerRequest.ListenerPort = requests.Integer(listener.Port)
-	listenerRequest.RegionId = NLBHandler.Region.Region // 일단은 동일 region으로 set.
+	listenerRequest.RegionId = NLBHandler.Region.Region // same region for now
 
 	// The BackendServerPort or VServerGroupId is required at lease one
 	listenerRequest.BackendServerPort = requests.Integer(vmGroup.Port) // 1 to 65535.	If the VServerGroupId parameter is not set, this parameter is required.
@@ -629,31 +651,7 @@ func (NLBHandler *AlibabaNLBHandler) addLoadBalancerTcpListener(nlbIID irs.IID, 
 	listenerRequest.HealthCheckConnectTimeout = requests.NewInteger(healthChecker.Timeout)
 	listenerRequest.HealthCheckInterval = requests.NewInteger(healthChecker.Interval)
 
-	// 필수만 set
-	////listenerRequest.Scheduler = "wrr"
-	//listenerRequest.PersistenceTimeout = requests.Integer(500) // 0 to 3600.  0 : session persistence is disabled
-	//listenerRequest.EstablishedTimeout = requests.Integer(500) // 100 to 900.
-	//
-	//listenerRequest.HealthyThreshold = requests.Integer(4)            // 2 to 10.
-	//listenerRequest.UnhealthyThreshold = requests.Integer(4)          // 2 to 10.
-	//listenerRequest.HealthCheckConnectTimeout = requests.Integer(100) // 1 to 300.
-	//listenerRequest.HealthCheckConnectPort = requests.Integer(80)     // 1 to 65535. If this parameter is not set, the port specified by BackendServerPort is used for health checks.
-	//listenerRequest.HealthCheckInterval = requests.Integer(3)         // 1 to 50
-	//listenerRequest.HealthCheckDomain = listener.DNSName
-	////listenerRequest.HealthCheckURI = ""
-	//listenerRequest.HealthCheckHttpCode = "http_2xx" // http_2xx, http_3xx, http_4xx, http_5xx
-	//listenerRequest.HealthCheckType = "tcp"          // tcp(default), http
-	//
-	//listenerRequest.VServerGroupId = ""
-	////listenerRequest.MasterSlaveServerGroupId = "" //You cannot specify the vServer group ID and primary/secondary server group ID at the same time.
-	//
-	////listenerRequest.AclId = ""// access control list
-	////listenerRequest.AclType = "black" // white/black
-	////listenerRequest.AclStatus = "off" // on/off
-	////listenerRequest.Description = ""
-	//
-	//listenerRequest.ConnectionDrain = "off" // on/off
-	//listenerRequest.ConnectionDrainTimeout = requests.Integer(300)
+	// set only the mandatory fields
 
 	callogger := call.GetLogger("HISCALL")
 	callLogInfo := call.CLOUDLOGSCHEMA{
@@ -693,7 +691,7 @@ func (NLBHandler *AlibabaNLBHandler) addLoadBalancerUdpListener(nlbIID irs.IID, 
 	listenerRequest.LoadBalancerId = nlbIID.SystemId
 	listenerRequest.Bandwidth = requests.NewInteger(-1) //For a pay-by-data-transfer Internet-facing Classic Load Balancer (CLB) instance, set the value to -1. This indicates that the maximum bandwidth value is unlimited.
 	listenerRequest.ListenerPort = requests.Integer(listener.Port)
-	listenerRequest.RegionId = NLBHandler.Region.Region                // 일단은 동일 region으로 set.
+	listenerRequest.RegionId = NLBHandler.Region.Region                // same region for now
 	listenerRequest.BackendServerPort = requests.Integer(vmGroup.Port) // 1 to 65535.	If the VServerGroupId parameter is not set, this parameter is required.
 
 	//listenerRequest.Scheduler = "wrr"
@@ -704,17 +702,6 @@ func (NLBHandler *AlibabaNLBHandler) addLoadBalancerUdpListener(nlbIID irs.IID, 
 	listenerRequest.UnhealthyThreshold = requests.NewInteger(healthChecker.Threshold)      // 2 to 10.
 	listenerRequest.HealthCheckConnectTimeout = requests.NewInteger(healthChecker.Timeout) // 1 to 300.
 	listenerRequest.HealthCheckInterval = requests.NewInteger(healthChecker.Interval)      // 1 to 50
-
-	//listenerRequest.HealthCheckReq = "" // 1 to 64
-	//listenerRequest.HealthCheckExp = "" // 1 to 64
-
-	//listenerRequest.VServerGroupId = ""//
-	//listenerRequest.MasterSlaveServerGroupId = "" //You cannot specify the vServer group ID and primary/secondary server group ID at the same time.
-
-	//listenerRequest.AclId = ""// access control list
-	//listenerRequest.AclType = "black" // white/black
-	//listenerRequest.AclStatus = "off" // on/off
-	//listenerRequest.Description = ""
 
 	callogger := call.GetLogger("HISCALL")
 	callLogInfo := call.CLOUDLOGSCHEMA{
@@ -744,10 +731,10 @@ func (NLBHandler *AlibabaNLBHandler) addLoadBalancerUdpListener(nlbIID irs.IID, 
 }
 
 /*
-// Listener 수정
+// Modify a listener
 
-		: Protocol, Port는 수정 불가, IP는 set하지 않음.
-		즉, 현재 cb-spider에서 alibaba listener는 수정 불가
+		: Protocol and Port cannot be modified, and IP is not set.
+		So an Alibaba listener cannot be modified in cb-spider at present.
 
 	    Protocol     string
 	    IP           string
@@ -756,7 +743,7 @@ func (NLBHandler *AlibabaNLBHandler) addLoadBalancerUdpListener(nlbIID irs.IID, 
 	    CspID        string
 	    KeyValueList []KeyValue
 
-		ps : sting to Integer 는 requests.Integer가 되나, int to Integer는 requests.NewInteger로
+		ps: a string converts to Integer with requests.Integer, an int with requests.NewInteger
 */
 func (NLBHandler *AlibabaNLBHandler) modifyLoadBalancerTcpListener(nlbIID irs.IID, nlbReqInfo irs.NLBInfo) (irs.ListenerInfo, error) {
 	listener := nlbReqInfo.Listener
@@ -765,33 +752,9 @@ func (NLBHandler *AlibabaNLBHandler) modifyLoadBalancerTcpListener(nlbIID irs.II
 	listenerRequest.LoadBalancerId = nlbIID.SystemId
 	listenerRequest.Bandwidth = requests.NewInteger(-1) //For a pay-by-data-transfer Internet-facing Classic Load Balancer (CLB) instance, set the value to -1. This indicates that the maximum bandwidth value is unlimited.
 	listenerRequest.ListenerPort = requests.Integer(listener.Port)
-	listenerRequest.RegionId = NLBHandler.Region.Region // 일단은 동일 region으로 set.
+	listenerRequest.RegionId = NLBHandler.Region.Region // same region for now
 
-	// 필수만 set
-	////listenerRequest.Scheduler = "wrr"
-	//listenerRequest.PersistenceTimeout = requests.Integer(500) // 0 to 3600.  0 : session persistence is disabled
-	//listenerRequest.EstablishedTimeout = requests.Integer(500) // 100 to 900.
-	//
-	//listenerRequest.HealthyThreshold = requests.Integer(4)            // 2 to 10.
-	//listenerRequest.UnhealthyThreshold = requests.Integer(4)          // 2 to 10.
-	//listenerRequest.HealthCheckConnectTimeout = requests.Integer(100) // 1 to 300.
-	//listenerRequest.HealthCheckConnectPort = requests.Integer(80)     // 1 to 65535. If this parameter is not set, the port specified by BackendServerPort is used for health checks.
-	//listenerRequest.HealthCheckInterval = requests.Integer(3)         // 1 to 50
-	//listenerRequest.HealthCheckDomain = listener.DNSName
-	////listenerRequest.HealthCheckURI = ""
-	//listenerRequest.HealthCheckHttpCode = "http_2xx" // http_2xx, http_3xx, http_4xx, http_5xx
-	//listenerRequest.HealthCheckType = "tcp"          // tcp(default), http
-	//
-	//listenerRequest.VServerGroupId = ""
-	////listenerRequest.MasterSlaveServerGroupId = "" //You cannot specify the vServer group ID and primary/secondary server group ID at the same time.
-	//
-	////listenerRequest.AclId = ""// access control list
-	////listenerRequest.AclType = "black" // white/black
-	////listenerRequest.AclStatus = "off" // on/off
-	////listenerRequest.Description = ""
-	//
-	//listenerRequest.ConnectionDrain = "off" // on/off
-	//listenerRequest.ConnectionDrainTimeout = requests.Integer(300)
+	// set only the mandatory fields
 
 	callogger := call.GetLogger("HISCALL")
 	callLogInfo := call.CLOUDLOGSCHEMA{
@@ -823,8 +786,8 @@ func (NLBHandler *AlibabaNLBHandler) modifyLoadBalancerTcpListener(nlbIID irs.II
 /*
 //modifyLoadBalancerUdpListener
 
-	TCP Listener와 호출하는 객체와 function 이름만 다르고 다른 항목이 같음
-	HTTP.. 등 다른 Listener도 추가될 수 있어 따로 뺌.
+	Same as the TCP Listener except the request object and function names
+	Kept separate because other listeners such as HTTP may be added.
 */
 func (NLBHandler *AlibabaNLBHandler) modifyLoadBalancerUdpListener(nlbIID irs.IID, nlbReqInfo irs.NLBInfo) (irs.ListenerInfo, error) {
 	listener := nlbReqInfo.Listener
@@ -833,7 +796,7 @@ func (NLBHandler *AlibabaNLBHandler) modifyLoadBalancerUdpListener(nlbIID irs.II
 	listenerRequest.LoadBalancerId = nlbIID.SystemId
 	listenerRequest.Bandwidth = requests.NewInteger(-1) //For a pay-by-data-transfer Internet-facing Classic Load Balancer (CLB) instance, set the value to -1. This indicates that the maximum bandwidth value is unlimited.
 	listenerRequest.ListenerPort = requests.Integer(listener.Port)
-	listenerRequest.RegionId = NLBHandler.Region.Region // 일단은 동일 region으로 set.
+	listenerRequest.RegionId = NLBHandler.Region.Region // same region for now
 
 	callogger := call.GetLogger("HISCALL")
 	callLogInfo := call.CLOUDLOGSCHEMA{
@@ -862,8 +825,32 @@ func (NLBHandler *AlibabaNLBHandler) modifyLoadBalancerUdpListener(nlbIID irs.II
 	return irs.ListenerInfo{}, nil
 }
 
+// Attempts for the calls retried by CreateNLB, and the base wait between attempts.
+// The wait grows with each attempt: interval, 2*interval, ...
+var (
+	nlbCreateGetAttempts      = 3
+	nlbRollbackDeleteAttempts = 3
+	nlbRetryInterval          = 3 * time.Second
+)
+
+// retryNLBCall calls fn until it succeeds or attempts calls have failed,
+// and returns the last error.
+func retryNLBCall(attempts int, what string, fn func() error) error {
+	var err error
+	for i := 1; i <= attempts; i++ {
+		if err = fn(); err == nil {
+			return nil
+		}
+		if i < attempts {
+			cblogger.Warnf("%s failed (attempt %d/%d), retrying: %v", what, i, attempts, err)
+			time.Sleep(time.Duration(i) * nlbRetryInterval)
+		}
+	}
+	return err
+}
+
 /*
-	현재는 Default ServerGroup 을 사용. VMGroup은 쓰지 않음.
+	Currently the Default ServerGroup is used; VMGroup is not used.
 	// CreateVServerGroup
 
 Examples:
@@ -879,7 +866,7 @@ func (NLBHandler *AlibabaNLBHandler) addVMGroupInfo(nlbIID irs.IID, nlbReqInfo i
 
 	vmGroupRequest := slb.CreateCreateVServerGroupRequest()
 	vmGroupRequest.LoadBalancerId = nlbIID.SystemId
-	vmGroupRequest.VServerGroupName = nlbIID.NameId // LB와 똑같은 이름 상관없음
+	vmGroupRequest.VServerGroupName = nlbIID.NameId // the same name as the LB is fine
 
 	vmHandler := AlibabaVMHandler{
 		Client:    NLBHandler.VMClient,
@@ -893,7 +880,7 @@ func (NLBHandler *AlibabaNLBHandler) addVMGroupInfo(nlbIID irs.IID, nlbReqInfo i
 		return irs.VMGroupInfo{}, errors.New("You can add at most 20 backend servers to a CLB instance in each request " + strconv.Itoa(vmCount))
 	}
 
-	remainingWeight := 100 // 전체 가중치
+	remainingWeight := 100 // total weight
 	weight := 100 / vmCount
 
 	var vms []string
@@ -901,7 +888,7 @@ func (NLBHandler *AlibabaNLBHandler) addVMGroupInfo(nlbIID irs.IID, nlbReqInfo i
 
 		backendServer := AlibabaNLBBackendServer{}
 		backendServer.ServerId = vmIId.SystemId
-		// vm 정보 조회해서 backendServer정보 set
+		// look up the vm and set the backendServer info
 		vmInfo, _ := vmHandler.GetVM(nlbIID)
 		// IP
 		backendServer.ServerIp = vmInfo.PublicIP
@@ -959,7 +946,7 @@ func (NLBHandler *AlibabaNLBHandler) addVMGroupInfo(nlbIID irs.IID, nlbReqInfo i
 }
 
 /*
-// Default ServerGroup 으로 Vserver Group 없이 instance만 추가
+// Add instances only, using the Default ServerGroup without a Vserver Group
 Examples:
 
 	ECS instance: [{ "ServerId": "i-xxxxxxxxx", "Weight": "100", "Type": "ecs", "Port":"80","Description":"test-112" }]
@@ -990,7 +977,7 @@ func (NLBHandler *AlibabaNLBHandler) addBackendServer(nlbIID irs.IID, nlbReqInfo
 		return irs.VMGroupInfo{}, errors.New("You can add at most 20 backend servers to a CLB instance in each request " + strconv.Itoa(vmCount))
 	}
 
-	remainingWeight := 100 // 전체 가중치
+	remainingWeight := 100 // total weight
 	weight := 100 / vmCount
 
 	var vms []string
@@ -1018,7 +1005,7 @@ func (NLBHandler *AlibabaNLBHandler) addBackendServer(nlbIID irs.IID, nlbReqInfo
 		}
 		vms = append(vms, string(backendServerJson))
 
-		// vmGroup 정보 갱신
+		// refresh the vmGroup info
 		returnVms = append(returnVms, vmIId)
 	}
 	backendServersRequest.BackendServers = "[" + strings.Join(vms, ",") + "]"
@@ -1058,7 +1045,7 @@ func (NLBHandler *AlibabaNLBHandler) addBackendServer(nlbIID irs.IID, nlbReqInfo
 }
 
 /*
-		ex) 현재는 ecs만 사용
+		ex) only ecs is used at present
 	    Remove an ECS instance: [{"ServerId":"i-bp1fq61enf4loa5i****", "Type": "ecs","Weight":"100"}]
 	    Remove an ENI: [{"ServerId":"eni-2ze1sdp5****","Type": "eni","Weight":"100"}]
 */
@@ -1073,7 +1060,7 @@ func (NLBHandler *AlibabaNLBHandler) removeBackendServer(nlbIID irs.IID, nlbReqI
 		backendServer := AlibabaNLBBackendServer{ServerId: vmIId.SystemId}
 
 		// type( ecs : elastic compute service instance / eni : elastic network interface / eci : elastic container instance )
-		backendServer.Type = "ecs" // 현재는 ecs로 fixed
+		backendServer.Type = "ecs" // fixed to ecs for now
 
 		backendServerJson, err := json.Marshal(backendServer)
 		if err != nil {
@@ -1112,8 +1099,8 @@ func (NLBHandler *AlibabaNLBHandler) removeBackendServer(nlbIID irs.IID, nlbReqI
 }
 
 /*
-실제로는 Listener 수정이나, 항목이 healthchecker 부분이라 modify health checker라고 함
-TCP는 protocol 변경 가능( http, tcp 중 택1), UDP는 protocol변경 불가능
+Actually a listener modification, but only the healthchecker part changes, hence modify health checker.
+TCP can change the protocol (http or tcp); UDP cannot change the protocol.
 */
 func (NLBHandler *AlibabaNLBHandler) modifyLoadBalancerTcpHealthChecker(nlbIID irs.IID, nlbReqInfo irs.NLBInfo) (irs.HealthCheckerInfo, error) {
 	listener := nlbReqInfo.Listener
@@ -1125,15 +1112,15 @@ func (NLBHandler *AlibabaNLBHandler) modifyLoadBalancerTcpHealthChecker(nlbIID i
 	listenerRequest.LoadBalancerId = nlbIID.SystemId
 	listenerRequest.ListenerPort = requests.Integer(listener.Port)
 
-	// healthchecker에 해당하는 값들만 set
-	if !strings.EqualFold(healthChecker.Protocol, "") { // healthchecker port변경 가능
+	// set only the healthchecker values
+	if !strings.EqualFold(healthChecker.Protocol, "") { // healthchecker protocol can be changed
 		if strings.EqualFold(healthChecker.Protocol, "tcp") || strings.EqualFold(healthChecker.Protocol, "http") {
 			listenerRequest.HealthCheckType = healthChecker.Protocol
 		} else {
 			return irs.HealthCheckerInfo{}, errors.New("The appropriate value for the healthcheck protocol is tcp and http ")
 		}
 	}
-	if !strings.EqualFold(healthChecker.Port, "") { // healthchecker port변경 가능
+	if !strings.EqualFold(healthChecker.Port, "") { // healthchecker port can be changed
 		listenerRequest.HealthCheckConnectPort = requests.Integer(healthChecker.Port)
 	}
 	if healthChecker.Threshold >= 2 && healthChecker.Threshold <= 10 {
@@ -1186,8 +1173,8 @@ func (NLBHandler *AlibabaNLBHandler) modifyLoadBalancerTcpHealthChecker(nlbIID i
 }
 
 /*
-실제로는 Listener 수정이나, 항목이 healthchecker 부분이라 modify health checker라고 함.
-UDP는 Protocol변경 불가. port만 변경 가능
+Actually a listener modification, but only the healthchecker part changes, hence modify health checker.
+UDP cannot change the protocol; only the port.
 */
 func (NLBHandler *AlibabaNLBHandler) modifyLoadBalancerUdpHealthChecker(nlbIID irs.IID, nlbReqInfo irs.NLBInfo) (irs.HealthCheckerInfo, error) {
 	listener := nlbReqInfo.Listener
@@ -1199,8 +1186,8 @@ func (NLBHandler *AlibabaNLBHandler) modifyLoadBalancerUdpHealthChecker(nlbIID i
 	listenerRequest.LoadBalancerId = nlbIID.SystemId
 	listenerRequest.ListenerPort = requests.Integer(listener.Port)
 
-	// healthchecker에 해당하는 값들만 set
-	if !strings.EqualFold(healthChecker.Port, "") { // healthchecker port변경 가능
+	// set only the healthchecker values
+	if !strings.EqualFold(healthChecker.Port, "") { // healthchecker port can be changed
 		listenerRequest.HealthCheckConnectPort = requests.Integer(healthChecker.Port)
 	}
 	if healthChecker.Threshold >= 2 && healthChecker.Threshold <= 10 {
@@ -1253,15 +1240,15 @@ func (NLBHandler *AlibabaNLBHandler) modifyLoadBalancerUdpHealthChecker(nlbIID i
 }
 
 /*
-TCPListener를 조회하여 CB-Spider의 객체에 맞게 set하여 return
-호출하는 곳에서 원하는 값을 추출하여 사용
+Get the TCP listener and set it into the CB-Spider object
+The caller extracts the values it needs
 */
 func (NLBHandler *AlibabaNLBHandler) describeLoadBalancerTcpListenerAttribute(nlbIID irs.IID, listener irs.ListenerInfo) (irs.NLBInfo, error) {
 	nlbInfo := irs.NLBInfo{}
 	vmGroup := irs.VMGroupInfo{}
 	healthChecker := irs.HealthCheckerInfo{}
 
-	// 조회
+	// query
 	listenerAttributeRequest := slb.CreateDescribeLoadBalancerTCPListenerAttributeRequest()
 	listenerAttributeRequest.LoadBalancerId = nlbIID.SystemId
 	listenerAttributeRequest.ListenerPort = requests.Integer(listener.Port)
@@ -1273,11 +1260,11 @@ func (NLBHandler *AlibabaNLBHandler) describeLoadBalancerTcpListenerAttribute(nl
 		return irs.NLBInfo{}, err
 	}
 
-	// backend 정보가 여기에 있어서 먼저 set.
+	// the backend info lives here, so set it first
 	vmGroup.Protocol = listener.Protocol
 	vmGroup.Port = strconv.Itoa(listenerAttributeResponse.BackendServerPort)
 
-	// health checker 정보가 여기에 있어서 set.
+	// the health checker info lives here, so set it
 	healthChecker.Protocol = listener.Protocol
 	healthChecker.Port = strconv.Itoa(listenerAttributeResponse.HealthCheckConnectPort)
 	healthChecker.Threshold = listenerAttributeResponse.HealthyThreshold
@@ -1285,24 +1272,22 @@ func (NLBHandler *AlibabaNLBHandler) describeLoadBalancerTcpListenerAttribute(nl
 	healthChecker.Interval = listenerAttributeResponse.HealthCheckInterval
 
 	nlbInfo.IId = nlbIID
-	//nlbInfo.Listener = listener// listener자체는 변경안됨( protocol, port 변경 불가함.)
 	nlbInfo.VMGroup = vmGroup
 	nlbInfo.HealthChecker = healthChecker
-	// 2025-03-13 StructToKeyValueList 사용으로 변경
 	nlbInfo.KeyValueList = irs.StructToKeyValueList(listenerAttributeResponse)
 	return nlbInfo, nil
 }
 
 /*
-UDP Listener를 조회하여 CB-Spider의 객체에 맞게 set하여 return
-호출하는 곳에서 원하는 값을 추출하여 사용
+Get the UDP listener and set it into the CB-Spider object
+The caller extracts the values it needs
 */
 func (NLBHandler *AlibabaNLBHandler) describeLoadBalancerUdpListenerAttribute(nlbIID irs.IID, listener irs.ListenerInfo) (irs.NLBInfo, error) {
 	nlbInfo := irs.NLBInfo{}
 	vmGroup := irs.VMGroupInfo{}
 	healthChecker := irs.HealthCheckerInfo{}
 
-	// 조회
+	// query
 	listenerAttributeRequest := slb.CreateDescribeLoadBalancerUDPListenerAttributeRequest()
 	listenerAttributeRequest.LoadBalancerId = nlbIID.SystemId
 	listenerAttributeRequest.ListenerPort = requests.Integer(listener.Port)
@@ -1314,11 +1299,11 @@ func (NLBHandler *AlibabaNLBHandler) describeLoadBalancerUdpListenerAttribute(nl
 		return irs.NLBInfo{}, err
 	}
 
-	// backend 정보가 여기에 있어서 먼저 set.
+	// the backend info lives here, so set it first
 	vmGroup.Protocol = listener.Protocol
 	vmGroup.Port = strconv.Itoa(listenerAttributeResponse.BackendServerPort)
 
-	// health checker 정보가 여기에 있어서 set.
+	// the health checker info lives here, so set it
 	healthChecker.Protocol = listener.Protocol
 	healthChecker.Port = strconv.Itoa(listenerAttributeResponse.HealthCheckConnectPort)
 	healthChecker.Threshold = listenerAttributeResponse.HealthyThreshold
@@ -1326,14 +1311,13 @@ func (NLBHandler *AlibabaNLBHandler) describeLoadBalancerUdpListenerAttribute(nl
 	healthChecker.Interval = listenerAttributeResponse.HealthCheckInterval
 
 	nlbInfo.IId = nlbIID
-	//nlbInfo.Listener = listener// listener자체는 변경안됨( protocol, port 변경 불가함.)
 	nlbInfo.VMGroup = vmGroup
 	nlbInfo.HealthChecker = healthChecker
 	return nlbInfo, nil
 }
 
 /*
-LB 생성 시 validation check
+Validation check on LB creation
 
 udplistener : You cannot specify ports 250, 4789, or 4790 for UDP listeners. They are system reserved ports.
 */
@@ -1406,7 +1390,6 @@ func (NLBHandler *AlibabaNLBHandler) ListIID() ([]*irs.IID, error) {
 	for {
 		result, err := NLBHandler.Client.DescribeLoadBalancers(request)
 		callLogInfo.ElapsedTime = call.Elapsed(callLogStart)
-		//cblogger.Debug(result)
 		if err != nil {
 			callLogInfo.ErrorMSG = err.Error()
 			callogger.Info(call.String(callLogInfo))

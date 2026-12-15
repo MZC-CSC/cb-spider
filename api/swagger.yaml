@@ -150,13 +150,14 @@ definitions:
           metadata (no CSP exposes this directly):
             - DISABLED: TLSInUse=false — the server offers no TLS at all (e.g. Alibaba/Tencent/NCP
               with TLS turned off).
-            - VERIFY_CA: TLSInUse=true, but the server's certificate has no Subject Alternative Name
-              at all, so hostname verification (VERIFY_IDENTITY) will always fail regardless of
-              client config — e.g. MySQL's own auto-generated certs on OpenStack Trove/NHN Cloud
+            - VERIFY_CA: TLSInUse=true, but the server's certificate is not valid for the Endpoint
+              host, so hostname verification (VERIFY_IDENTITY) against the Endpoint always fails —
+              e.g. MySQL's own auto-generated certs without any Subject Alternative Name on OpenStack
+              Trove/NHN Cloud, or GCP, whose Endpoint is an IP while its certificate has only a DNS SAN
               (see test/rdbms-mysql-test/tls-test/README.md's Known Caveats). Chain-only
               verification against CACertificate above still works.
-            - VERIFY_IDENTITY: TLSInUse=true and the certificate carries a usable SAN (e.g. AWS,
-              Azure, GCP, IBM) — the strongest mode is safe to use.
+            - VERIFY_IDENTITY: TLSInUse=true and the certificate is valid for the Endpoint host
+              (e.g. AWS, Azure, IBM) — the strongest mode is safe to use.
           Empty when TLSInUse=true but the certificate probe itself failed (see CACertificateError):
           there's then no basis to tell VERIFY_CA and VERIFY_IDENTITY apart.
         type: string
@@ -505,6 +506,121 @@ definitions:
     - FID
     - IKeyValueList
     - OKeyValueList
+    type: object
+  spider.ClusterAutoscalerInfo:
+    description: Node Autoscaler Information of a Kubernetes Cluster
+    properties:
+      KeyValueList:
+        items:
+          $ref: '#/definitions/spider.KeyValue'
+        type: array
+      Mechanism:
+        allOf:
+        - $ref: '#/definitions/spider.ClusterAutoscalerMechanism'
+        example: BuiltIn
+      Scope:
+        allOf:
+        - $ref: '#/definitions/spider.ClusterAutoscalerScope'
+        example: Cluster
+      Settings:
+        $ref: '#/definitions/spider.ClusterAutoscalerSettings'
+      Support:
+        $ref: '#/definitions/spider.ClusterAutoscalerSettingsSupport'
+    required:
+    - Mechanism
+    type: object
+  spider.ClusterAutoscalerMechanism:
+    enum:
+    - BuiltIn
+    - Addon
+    - None
+    type: string
+    x-enum-comments:
+      ClusterAutoscalerAddon: a CSP add-on installed in the Cluster (e.g., IKS cluster-autoscaler)
+      ClusterAutoscalerBuiltIn: run by the CSP control plane (e.g., AKS, GKE, TKE)
+      ClusterAutoscalerNone: the CSP runs no node autoscaler; the user installs one
+        (e.g., EKS)
+    x-enum-descriptions:
+    - run by the CSP control plane (e.g., AKS, GKE, TKE)
+    - a CSP add-on installed in the Cluster (e.g., IKS cluster-autoscaler)
+    - the CSP runs no node autoscaler; the user installs one (e.g., EKS)
+    x-enum-varnames:
+    - ClusterAutoscalerBuiltIn
+    - ClusterAutoscalerAddon
+    - ClusterAutoscalerNone
+  spider.ClusterAutoscalerScope:
+    enum:
+    - Cluster
+    - NodeGroup
+    type: string
+    x-enum-comments:
+      ClusterAutoscalerScopeCluster: one setting for every node group of the Cluster
+      ClusterAutoscalerScopeNodeGroup: per node group; a Cluster-wide change is applied
+        to each node group
+    x-enum-descriptions:
+    - one setting for every node group of the Cluster
+    - per node group; a Cluster-wide change is applied to each node group
+    x-enum-varnames:
+    - ClusterAutoscalerScopeCluster
+    - ClusterAutoscalerScopeNodeGroup
+  spider.ClusterAutoscalerSettingSupport:
+    enum:
+    - ReadWrite
+    - ReadOnly
+    - WriteOnly
+    - NotSupported
+    type: string
+    x-enum-comments:
+      ClusterAutoscalerReadOnly: the CSP fixes or only reports the value
+      ClusterAutoscalerWriteOnly: the CSP API can set the value but cannot return
+        it
+    x-enum-descriptions:
+    - ""
+    - the CSP fixes or only reports the value
+    - the CSP API can set the value but cannot return it
+    - ""
+    x-enum-varnames:
+    - ClusterAutoscalerReadWrite
+    - ClusterAutoscalerReadOnly
+    - ClusterAutoscalerWriteOnly
+    - ClusterAutoscalerNotSupported
+  spider.ClusterAutoscalerSettings:
+    description: Scale-down settings of the node autoscaler of a Kubernetes Cluster
+    properties:
+      ScaleDownDelayAfterAddMinutes:
+        description: no scale-down evaluation for this long after a scale-up
+        example: 10
+        type: integer
+      ScaleDownEnabled:
+        example: true
+        type: boolean
+      ScaleDownUnneededMinutes:
+        description: how long a node must be unneeded before it is removed
+        example: 10
+        type: integer
+      ScaleDownUtilizationThreshold:
+        description: 0-1; a node below this requested share is a scale-down candidate
+        example: 0.5
+        type: number
+    type: object
+  spider.ClusterAutoscalerSettingsSupport:
+    properties:
+      ScaleDownDelayAfterAddMinutes:
+        allOf:
+        - $ref: '#/definitions/spider.ClusterAutoscalerSettingSupport'
+        example: ReadWrite
+      ScaleDownEnabled:
+        allOf:
+        - $ref: '#/definitions/spider.ClusterAutoscalerSettingSupport'
+        example: ReadWrite
+      ScaleDownUnneededMinutes:
+        allOf:
+        - $ref: '#/definitions/spider.ClusterAutoscalerSettingSupport'
+        example: ReadWrite
+      ScaleDownUtilizationThreshold:
+        allOf:
+        - $ref: '#/definitions/spider.ClusterAutoscalerSettingSupport'
+        example: ReadWrite
     type: object
   spider.ClusterInfo:
     description: Kubernetes Cluster Information
@@ -2804,6 +2920,17 @@ definitions:
     - ConnectionName
     - ReqInfo
     type: object
+  spider.ClusterAutoscalerSetRequest:
+    properties:
+      ConnectionName:
+        example: azure-connection
+        type: string
+      ReqInfo:
+        $ref: '#/definitions/spider.ClusterAutoscalerSettings'
+    required:
+    - ConnectionName
+    - ReqInfo
+    type: object
   spider.ClusterChangeNodeGroupScalingRequest:
     properties:
       ConnectionName:
@@ -3364,6 +3491,12 @@ definitions:
         type: boolean
       quotaInfoHandler:
         description: 'support: true, do not support: false'
+        type: boolean
+      rdbms_VPC_SCOPED:
+        description: |-
+          RDBMS_VPC_SCOPED: true if an RDBMS attaches to the whole VPC (network), so the CSP may
+          allocate its IP from any Subnet of the VPC, not only the requested ones (e.g., OpenStack Trove).
+          The runtime then treats every Subnet of the VPC as in use while the RDBMS is being created.
         type: boolean
       rdbmshandler:
         description: 'support: true, do not support: false'
@@ -5715,6 +5848,81 @@ paths:
       summary: List All MyImage Info
       tags:
       - '[MyImage Management]'
+  /allnic:
+    get:
+      consumes:
+      - application/json
+      description: Retrieve a comprehensive list of all NICs associated with a specific
+        connection, <br> including those mapped between CB-Spider and the CSP, <br>
+        only registered in CB-Spider's metadata, <br> and only existing in the CSP.
+      operationId: list-all-nic
+      parameters:
+      - description: The name of the Connection to list NICs for
+        in: query
+        name: ConnectionName
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: List of all NICs within the specified connection, including
+            NICs in CB-Spider only, CSP only, and mapped between both.
+          schema:
+            $ref: '#/definitions/spider.AllResourceListResponse'
+        "400":
+          description: Bad Request, possibly due to invalid query parameter
+          schema:
+            $ref: '#/definitions/spider.SimpleMsg'
+        "404":
+          description: Resource Not Found
+          schema:
+            $ref: '#/definitions/spider.SimpleMsg'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/spider.SimpleMsg'
+      summary: List All NICs in a Connection
+      tags:
+      - '[NIC Management]'
+  /allnicinfo:
+    get:
+      consumes:
+      - application/json
+      description: Retrieve a comprehensive list of all NIC information associated
+        with a specific connection, <br> including those mapped between CB-Spider
+        and the CSP, <br> only registered in CB-Spider's metadata, <br> and only existing
+        in the CSP.
+      operationId: list-all-nic-info
+      parameters:
+      - description: The name of the Connection to list NIC information for
+        in: query
+        name: ConnectionName
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: List of all NIC information within the specified connection,
+            including NICs in CB-Spider only, CSP only, and mapped between both.
+          schema:
+            $ref: '#/definitions/spider.AllResourceInfoListResponse'
+        "400":
+          description: Bad Request, possibly due to invalid query parameter
+          schema:
+            $ref: '#/definitions/spider.SimpleMsg'
+        "404":
+          description: Resource Not Found
+          schema:
+            $ref: '#/definitions/spider.SimpleMsg'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/spider.SimpleMsg'
+      summary: List All NIC Info
+      tags:
+      - '[NIC Management]'
   /allnlb:
     get:
       consumes:
@@ -5793,6 +6001,82 @@ paths:
       summary: List All NLB Info
       tags:
       - '[NLB Management]'
+  /allpublicip:
+    get:
+      consumes:
+      - application/json
+      description: Retrieve a comprehensive list of all PublicIPs associated with
+        a specific connection, <br> including those mapped between CB-Spider and the
+        CSP, <br> only registered in CB-Spider's metadata, <br> and only existing
+        in the CSP.
+      operationId: list-all-publicip
+      parameters:
+      - description: The name of the Connection to list PublicIPs for
+        in: query
+        name: ConnectionName
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: List of all PublicIPs within the specified connection, including
+            PublicIPs in CB-Spider only, CSP only, and mapped between both.
+          schema:
+            $ref: '#/definitions/spider.AllResourceListResponse'
+        "400":
+          description: Bad Request, possibly due to invalid query parameter
+          schema:
+            $ref: '#/definitions/spider.SimpleMsg'
+        "404":
+          description: Resource Not Found
+          schema:
+            $ref: '#/definitions/spider.SimpleMsg'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/spider.SimpleMsg'
+      summary: List All PublicIPs in a Connection
+      tags:
+      - '[PublicIP Management]'
+  /allpublicipinfo:
+    get:
+      consumes:
+      - application/json
+      description: Retrieve a comprehensive list of all PublicIP information associated
+        with a specific connection, <br> including those mapped between CB-Spider
+        and the CSP, <br> only registered in CB-Spider's metadata, <br> and only existing
+        in the CSP.
+      operationId: list-all-publicip-info
+      parameters:
+      - description: The name of the Connection to list PublicIP information for
+        in: query
+        name: ConnectionName
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: List of all PublicIP information within the specified connection,
+            including PublicIPs in CB-Spider only, CSP only, and mapped between both.
+          schema:
+            $ref: '#/definitions/spider.AllResourceInfoListResponse'
+        "400":
+          description: Bad Request, possibly due to invalid query parameter
+          schema:
+            $ref: '#/definitions/spider.SimpleMsg'
+        "404":
+          description: Resource Not Found
+          schema:
+            $ref: '#/definitions/spider.SimpleMsg'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/spider.SimpleMsg'
+      summary: List All PublicIP Info
+      tags:
+      - '[PublicIP Management]'
   /allrdbms:
     get:
       consumes:
@@ -6496,6 +6780,92 @@ paths:
           schema:
             $ref: '#/definitions/spider.SimpleMsg'
       summary: Get Cluster
+      tags:
+      - '[Cluster Management]'
+  /cluster/{Name}/autoscaler:
+    get:
+      consumes:
+      - application/json
+      description: Get the node autoscaler of a Cluster (BuiltIn, Addon or None) and
+        its scale-down settings, read through the CSP API. <br> Support tells, per
+        setting, whether the CSP API can read and write it (ReadWrite, ReadOnly, WriteOnly,
+        NotSupported). <br> Returns 501 when the driver does not support this API.
+      operationId: get-cluster-autoscaler
+      parameters:
+      - description: The name of the Cluster
+        in: path
+        name: Name
+        required: true
+        type: string
+      - description: The name of the Connection to use
+        in: query
+        name: ConnectionName
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: Node autoscaler of the Cluster
+          schema:
+            $ref: '#/definitions/spider.ClusterAutoscalerInfo'
+        "400":
+          description: Bad Request, possibly due to missing parameters
+          schema:
+            $ref: '#/definitions/spider.SimpleMsg'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/spider.SimpleMsg'
+        "501":
+          description: Not Implemented for this CSP
+          schema:
+            $ref: '#/definitions/spider.SimpleMsg'
+      summary: Get the Node Autoscaler of a Cluster
+      tags:
+      - '[Cluster Management]'
+    put:
+      consumes:
+      - application/json
+      description: 'Change the scale-down settings of the node autoscaler of a Cluster
+        through the CSP API. Only the settings given are changed. <br> A setting that
+        the CSP API cannot write (see Support in the GET result) is rejected with
+        501 before anything is changed. <br> Ranges: minutes 1-1440, utilization threshold
+        greater than 0 and at most 1. <br> When Scope is NodeGroup (e.g., NHN), the
+        change is applied to every node group of the Cluster.'
+      operationId: set-cluster-autoscaler
+      parameters:
+      - description: The name of the Cluster
+        in: path
+        name: Name
+        required: true
+        type: string
+      - description: Request body for changing the scale-down settings
+        in: body
+        name: ClusterAutoscalerSetRequest
+        required: true
+        schema:
+          $ref: '#/definitions/spider.ClusterAutoscalerSetRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: Node autoscaler of the Cluster after the change
+          schema:
+            $ref: '#/definitions/spider.ClusterAutoscalerInfo'
+        "400":
+          description: Bad Request, possibly due to missing parameters
+          schema:
+            $ref: '#/definitions/spider.SimpleMsg'
+        "500":
+          description: Internal Server Error, including out-of-range values
+          schema:
+            $ref: '#/definitions/spider.SimpleMsg'
+        "501":
+          description: Not Implemented for this CSP or setting
+          schema:
+            $ref: '#/definitions/spider.SimpleMsg'
+      summary: Change the Scale-down Settings of a Cluster
       tags:
       - '[Cluster Management]'
   /cluster/{Name}/nodegroup:
@@ -7975,6 +8345,47 @@ paths:
       summary: Delete CSP MyImage
       tags:
       - '[MyImage Management]'
+  /cspnic/{Id}:
+    delete:
+      consumes:
+      - application/json
+      description: Delete a specified CSP NIC that is not managed by CB-Spider.
+      operationId: delete-csp-nic
+      parameters:
+      - description: Request body for deleting a CSP NIC
+        in: body
+        name: ConnectionRequest
+        required: true
+        schema:
+          $ref: '#/definitions/spider.ConnectionRequest'
+      - description: The CSP NIC ID to delete
+        in: path
+        name: Id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: Result of the delete operation
+          schema:
+            $ref: '#/definitions/spider.BooleanInfo'
+        "400":
+          description: Bad Request, possibly due to invalid JSON structure or missing
+            fields
+          schema:
+            $ref: '#/definitions/spider.SimpleMsg'
+        "404":
+          description: Resource Not Found
+          schema:
+            $ref: '#/definitions/spider.SimpleMsg'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/spider.SimpleMsg'
+      summary: Delete CSP NIC
+      tags:
+      - '[NIC Management]'
   /cspnlb/{Id}:
     delete:
       consumes:
@@ -8016,6 +8427,47 @@ paths:
       summary: Delete CSP NLB
       tags:
       - '[NLB Management]'
+  /csppublicip/{Id}:
+    delete:
+      consumes:
+      - application/json
+      description: Delete a specified CSP PublicIP that is not managed by CB-Spider.
+      operationId: delete-csp-publicip
+      parameters:
+      - description: Request body for deleting a CSP PublicIP
+        in: body
+        name: ConnectionRequest
+        required: true
+        schema:
+          $ref: '#/definitions/spider.ConnectionRequest'
+      - description: The CSP PublicIP ID to delete
+        in: path
+        name: Id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: Result of the delete operation
+          schema:
+            $ref: '#/definitions/spider.BooleanInfo'
+        "400":
+          description: Bad Request, possibly due to invalid JSON structure or missing
+            fields
+          schema:
+            $ref: '#/definitions/spider.SimpleMsg'
+        "404":
+          description: Resource Not Found
+          schema:
+            $ref: '#/definitions/spider.SimpleMsg'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/spider.SimpleMsg'
+      summary: Delete CSP PublicIP
+      tags:
+      - '[PublicIP Management]'
   /csprdbms/{Id}:
     delete:
       consumes:

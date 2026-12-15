@@ -3,6 +3,15 @@
 <head>
     <meta charset="UTF-8">
     <style>
+        .dash-item { position: relative; }
+        .mini-dash-pop {
+            display: none; position: absolute; top: 2px; right: 2px; z-index: 2;
+            font-size: 10px; font-weight: 600; line-height: 1; padding: 3px 5px; border-radius: 9px;
+            border: 1px solid #7dd3fc; background: #e0f2fe; color: #0369a1; cursor: pointer;
+        }
+        .mini-dash-pop:hover { background: #bae6fd; }
+        .dash-item:hover .mini-dash-pop { display: block; }
+        .mini-dash-pop.on { display: block; background: #0369a1; color: #fff; border-color: #0369a1; }
         .menu-item {
             margin: 0; /* Remove margin between menu items */
             padding: 5px 2px; /* compact: reduced horizontal padding, slightly larger vertical spacing */
@@ -57,13 +66,80 @@
             background-color: #666; /* Change color to a darker shade */
             margin: 3px auto; /* compact: separate the divider and center it */
         }
+        /* Hide / show menus (e.g. hide WIP menus for a demo): × on hover, restore list at the bottom */
+        .menu-item.hideable { position: relative; }
+        .menu-hide {
+            display: none; position: absolute; top: 1px; right: 2px; z-index: 2;
+            font-size: 13px; font-weight: bold; line-height: 1; padding: 1px 3px; border-radius: 3px;
+            color: #888; cursor: pointer;
+        }
+        .menu-hide:hover { color: #c62828; background-color: #fde2e2; }
+        .menu-item.hideable:hover .menu-hide { display: block; }
+        .menu-item.user-hidden, .divider.user-hidden { display: none; }
+        .hidden-menus { text-align: center; margin: 6px 0 10px; font-size: 10px; }
+        .hidden-menus-toggle {
+            border: 1px solid #ccc; border-radius: 9px; background: #fff; color: #555;
+            font-size: 10px; font-weight: bold; padding: 2px 6px; cursor: pointer;
+        }
+        .hidden-menus-toggle:hover { background: #f0f0f0; }
+        .hidden-menus-list { display: none; margin-top: 4px; }
+        .hidden-menus.open .hidden-menus-list { display: block; }
+        .hidden-menus-list div {
+            padding: 2px 0; color: #0645AD; font-weight: bold; cursor: pointer; white-space: nowrap;
+        }
+        .hidden-menus-list div:hover { text-decoration: underline; }
+        .hidden-menus-list .show-all { color: #555; border-top: 1px solid #ddd; margin-top: 2px; }
     </style>
     <script>
+        // Resource menus that have a dedicated multi-connection page (/adminweb/<menu>/multi).
+        // Add to this list as more resources get multi-connection support.
+        const multiConnectionCapableMenus = ['vpc', 'securitygroup', 'keypair', 'vm', 'disk', 'myimage', 'nlb', 'cluster', 's3', 'rdbms'];
+
+        function tryMultiConnectionRedirect(menu, event) {
+            if (!multiConnectionCapableMenus.includes(menu)) {
+                return false;
+            }
+
+            let multiConnections = null;
+            try {
+                multiConnections = JSON.parse(sessionStorage.getItem('multiConnections') || 'null');
+            } catch (e) {
+                multiConnections = null;
+            }
+
+            if (!multiConnections || multiConnections.length <= 1) {
+                return false;
+            }
+
+            // load=async: the page opens at once and lists each connection in parallel, showing a
+            // progress box per connection (instead of the progress bar of the whole page)
+            const ids = multiConnections.map(c => encodeURIComponent(c.ConfigName)).join(',');
+            const targetUrl = `/spider/adminweb/${menu}/multi?ids=${ids}&load=async`;
+            const iframe = parent.frames['body_frame'];
+
+            iframe.onload = null;
+            iframe.onerror = function() {
+                alert('Failed to load the page. Please try again.');
+            };
+
+            iframe.location.href = targetUrl;
+
+            changeSelectedImage(menu);
+            parent.postMessage({ type: 'deselectMainMenu' }, '*');
+            return true;
+        }
+
         function checkConnectionAndRedirect(menu, event) {
+            if (tryMultiConnectionRedirect(menu, event)) {
+                return;
+            }
+
             const topMenuFrame = parent.document.querySelector('.top-menu');
             const connectionNameElement = topMenuFrame ? topMenuFrame.querySelector('#selectedConfigName') : null;
             const connectionName = connectionNameElement ? connectionNameElement.innerText.replace('Connection Name: ', '') : '';
-            if (!connectionName || connectionName === 'Please select a connection first.') {
+            // main.html marks "no connection selected" with data-noconn (the shown text varies by page)
+            const noConnection = !connectionName || (connectionNameElement && connectionNameElement.dataset.noconn === '1');
+            if (noConnection && menu !== 'topology') {
                 alert('Please select a connection first.');
                 event.preventDefault();
                 return;
@@ -83,11 +159,19 @@
                 s3: "/spider/adminweb/s3",
                 filesystem: "/spider/adminweb/filesystem",
                 rdbms: "/spider/adminweb/rdbms",
-                dns: "/spider/adminweb/dns",
                 topology: "/spider/adminweb/topology"
             };
 
-            const targetUrl = `${menuUrlMap[menu]}/${encodeURIComponent(connectionName)}`;
+            // Topology: the view shown last in the Topology (all connections by default), not the selected
+            // connection of the other pages (single or multi-connection)
+            let targetUrl = `${menuUrlMap[menu]}/${encodeURIComponent(connectionName)}`;
+            if (menu === 'topology') {
+                let topologyConnection = '';
+                try { topologyConnection = sessionStorage.getItem('topologyConnection') || ''; } catch (e) {}
+                targetUrl = topologyConnection
+                    ? `${menuUrlMap.topology}/${encodeURIComponent(topologyConnection)}`
+                    : '/spider/adminweb/topology-all';
+            }
             const iframe = parent.frames['body_frame'];
 
             // Show progress bar
@@ -113,7 +197,8 @@
             changeSelectedImage(menu);
             const menuUrlMap = {
                 dashboard: "/spider/adminweb/dashboard",
-                connection: "/spider/adminweb/connectionconfig"
+                connection: "/spider/adminweb/connectionconfig",
+                loganalytics: "/spider/adminweb/loganalytics"
             };
 
             const targetUrl = menuUrlMap[menu];
@@ -144,15 +229,15 @@
             'publicip': 'disk',
             'rdbms':    'disk',
             'topology': 'vpc',
-            'filesystem': 'filesystem',
-            'dns':      'nlb'
+            'loganalytics': 'dashboard',
+            'filesystem': 'filesystem'
         };
         function getIconBase(menu) {
             return menuIconBase[menu] || menu;
         }
 
         function changeSelectedImage(selectedMenu) {
-            const menus = ['dashboard', 'connection', 'vpc', 'securitygroup', 'keypair', 'vm', 'publicip', 'nic', 'disk', 'myimage', 'nlb', 'cluster', 's3', 'filesystem', 'rdbms', 'dns', 'topology'];
+            const menus = ['dashboard', 'connection', 'vpc', 'securitygroup', 'keypair', 'vm', 'publicip', 'nic', 'disk', 'myimage', 'nlb', 'cluster', 's3', 'filesystem', 'rdbms', 'topology', 'loganalytics'];
             menus.forEach(menu => {
                 const imgElement = document.getElementById(menu + '-img');
                 const menuEl    = imgElement ? imgElement.closest('.menu-item') : null;
@@ -171,7 +256,7 @@
 
         window.addEventListener('message', function(event) {
             if (event.data.type === 'deselectLeftMenu') {
-                const menus = ['dashboard', 'connection', 'vpc', 'securitygroup', 'keypair', 'vm', 'publicip', 'nic', 'disk', 'myimage', 'nlb', 'cluster', 's3', 'filesystem', 'rdbms', 'dns', 'topology'];
+                const menus = ['dashboard', 'connection', 'vpc', 'securitygroup', 'keypair', 'vm', 'publicip', 'nic', 'disk', 'myimage', 'nlb', 'cluster', 's3', 'filesystem', 'rdbms', 'topology', 'loganalytics'];
                 menus.forEach(menu => {
                     const imgElement = document.getElementById(menu + '-img');
                     const menuEl    = imgElement ? imgElement.closest('.menu-item') : null;
@@ -189,9 +274,13 @@
         <img src="./images/logo.png" border="0">
     </a>
     <div class="divider"></div> <!-- Divider after logo -->
-    <div class="menu-item" onclick="selectLeftMenu('dashboard')">
+    <div class="menu-item dash-item" onclick="selectLeftMenu('dashboard')">
         <img id="dashboard-img" src="./images/left-menu/dashboard.png" alt="Dashboard Icon">
         <div class="menu-text">Dashboard</div>
+        <!-- shown on hover (and while open): floating Mini Dashboard over any page -->
+        <button id="miniDashToggle" class="mini-dash-pop" type="button"
+                onclick="event.stopPropagation(); parent.toggleMiniDash && parent.toggleMiniDash();"
+                title="Mini Dashboard: a floating Dashboard that stays over other menus">⧉ Mini</button>
     </div>
     <div class="menu-item" onclick="selectLeftMenu('connection')">
         <img id="connection-img" src="./images/left-menu/connection.png" alt="Connection Icon">
@@ -235,11 +324,7 @@
         <img id="nlb-img" src="./images/left-menu/nlb.png" alt="NLB Icon">
         <div class="menu-text">NLB</div>
     </div>
-    <div class="menu-item" onclick="checkConnectionAndRedirect('dns', event)">
-        <img id="dns-img" src="./images/left-menu/nlb.png" alt="DNS Icon">
-        <div class="menu-text">DNS (WIP)</div>
-    </div>
-    <div class="divider"></div> <!-- Divider after NLB/DNS -->
+    <div class="divider"></div> <!-- Divider after NLB -->
     <div class="menu-item" onclick="checkConnectionAndRedirect('cluster', event)">
         <img id="cluster-img" src="./images/left-menu/cluster.png" alt="Cluster Icon">
         <div class="menu-text">Cluster</div>
@@ -262,5 +347,109 @@
         <img id="topology-img" src="./images/left-menu/vpc.png" alt="Topology Icon">
         <div class="menu-text">Topology</div>
     </div>
+    <div class="divider"></div> <!-- Divider after Topology -->
+    <div class="menu-item" onclick="selectLeftMenu('loganalytics')" title="Multi-cloud analytics of CSP API calls, latency and errors from the Call-Log and the Spider Log">
+        <img id="loganalytics-img" src="./images/left-menu/dashboard.png" alt="Log Analytics Icon">
+        <div class="menu-text">Log Analytics</div>
+    </div>
+    <div id="hiddenMenus" class="hidden-menus" style="display: none;">
+        <button type="button" class="hidden-menus-toggle" onclick="this.parentElement.classList.toggle('open')"></button>
+        <div class="hidden-menus-list"></div>
+    </div>
+    <script>
+        // ---- Hide / show menus ----
+        // Resource menus can be hidden by their × (e.g. WIP menus during a demo) and shown again from the
+        // "N hidden" list at the bottom. The hidden menus are kept in localStorage (this browser).
+        // Dashboard, Connection and Topology are always shown.
+        const HIDDEN_MENUS_KEY = 'adminwebHiddenLeftMenus';
+        const ALWAYS_SHOWN_MENUS = ['dashboard', 'connection', 'topology'];
+
+        function loadHiddenMenus() {
+            try {
+                const list = JSON.parse(localStorage.getItem(HIDDEN_MENUS_KEY) || '[]');
+                return Array.isArray(list) ? list : [];
+            } catch (e) {
+                return [];
+            }
+        }
+
+        function saveHiddenMenus(list) {
+            try { localStorage.setItem(HIDDEN_MENUS_KEY, JSON.stringify(list)); } catch (e) {}
+        }
+
+        // menu key → its .menu-item (from the icon id "<key>-img"), for the hideable menus
+        function hideableMenus() {
+            const menus = {};
+            document.querySelectorAll('.menu-item img[id$="-img"]').forEach(img => {
+                const key = img.id.slice(0, -4);
+                if (ALWAYS_SHOWN_MENUS.includes(key)) return;
+                menus[key] = img.closest('.menu-item');
+            });
+            return menus;
+        }
+
+        function applyHiddenMenus() {
+            const hidden = loadHiddenMenus(), menus = hideableMenus();
+            Object.entries(menus).forEach(([key, item]) => item.classList.toggle('user-hidden', hidden.includes(key)));
+
+            // no divider at the end or right after another divider (all the menus between them hidden)
+            let lastShownIsDivider = true, lastDivider = null;
+            Array.from(document.body.children).forEach(el => {
+                if (el.classList.contains('divider')) {
+                    el.classList.toggle('user-hidden', lastShownIsDivider);
+                    if (!lastShownIsDivider) { lastShownIsDivider = true; lastDivider = el; }
+                } else if (el.classList.contains('menu-item') && !el.classList.contains('user-hidden')) {
+                    lastShownIsDivider = false;
+                }
+            });
+            if (lastShownIsDivider && lastDivider) lastDivider.classList.add('user-hidden');
+
+            // restore list
+            const box = document.getElementById('hiddenMenus');
+            const shownHidden = hidden.filter(key => menus[key]);
+            box.style.display = shownHidden.length ? '' : 'none';
+            if (!shownHidden.length) box.classList.remove('open');
+            box.querySelector('.hidden-menus-toggle').textContent = `${shownHidden.length} hidden ▾`;
+            const list = box.querySelector('.hidden-menus-list');
+            list.innerHTML = '';
+            shownHidden.forEach(key => {
+                const row = document.createElement('div');
+                row.textContent = menus[key].querySelector('.menu-text').textContent;
+                row.title = 'Show this menu again';
+                row.addEventListener('click', () => {
+                    saveHiddenMenus(loadHiddenMenus().filter(k => k !== key));
+                    applyHiddenMenus();
+                });
+                list.appendChild(row);
+            });
+            if (shownHidden.length > 1) {
+                const all = document.createElement('div');
+                all.className = 'show-all';
+                all.textContent = 'Show all';
+                all.addEventListener('click', () => {
+                    saveHiddenMenus(loadHiddenMenus().filter(k => !menus[k]));
+                    applyHiddenMenus();
+                });
+                list.appendChild(all);
+            }
+        }
+
+        Object.entries(hideableMenus()).forEach(([key, item]) => {
+            item.classList.add('hideable');
+            const btn = document.createElement('span');
+            btn.className = 'menu-hide';
+            btn.textContent = '×';
+            btn.title = 'Hide this menu';
+            btn.addEventListener('click', event => {
+                event.stopPropagation();    // not a menu click
+                const hidden = loadHiddenMenus();
+                if (!hidden.includes(key)) hidden.push(key);
+                saveHiddenMenus(hidden);
+                applyHiddenMenus();
+            });
+            item.appendChild(btn);
+        });
+        applyHiddenMenus();
+    </script>
 </body>
 </html>

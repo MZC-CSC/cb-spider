@@ -1,6 +1,5 @@
 package resources
 
-//20211104 개선안 I에 의해 Region 파라메터 대신 세션의 Region 정보로 대체함.
 import (
 	"errors"
 	"strconv"
@@ -18,30 +17,17 @@ type AlibabaVmSpecHandler struct {
 	Client *ecs.Client
 }
 
-// 인스턴스 스펙 정보를 추출함
+// Extract the instance spec info
 func ExtractVMSpecInfo(Region string, instanceTypeInfo ecs.InstanceType) irs.VMSpecInfo {
-	//@TODO : 2020-03-26 Ali클라우드 API 구조가 바뀐 것 같아서 임시로 변경해 놓음.
-	//윈도우즈에서는 ecs.InstanceType를 인식하지만 Mac과 신규 API에서는 ecs.InstanceType를 못찾고 ecs.InstanceTypeInDescribeInstanceTypes를 이용함.
-	//func ExtractVMSpecInfo(Region string, instanceTypeInfo ecs.InstanceTypeInDescribeInstanceTypes) irs.VMSpecInfo {
-	//@todo : 2020-04-20 ecs.InstanceTypeInDescribeInstanceTypes을 인식 못해서 다시 ecs.InstanceType을 사용함.
-	//func ExtractVMSpecInfo(Region string, instanceTypeInfo ecs.InstanceType) irs.VMSpecInfo {
-	//ecs.InstanceType
 	cblogger.Infof("ExtractVMSpecInfo : Region:[%s] / SpecName:[%s]", Region, instanceTypeInfo.InstanceTypeFamily)
-	//cblogger.Debug(instanceTypeInfo)
 
 	vCpuInfo := irs.VCpuInfo{
 		Count:    "-1",
 		ClockGHz: "-1",
 	}
-	// gpuInfoList := []irs.GpuInfo{
-	// 	{
-	// 		Count: strconv.Itoa(instanceTypeInfo.GPUAmount),
-	// 		Model: instanceTypeInfo.GPUSpec,
-	// 	},
-	// }
 	gpuInfoList := []irs.GpuInfo{}
 
-	// 기본 값 설정
+	// default values
 	gpuInfo := irs.GpuInfo{
 		Count:          "-1",
 		Model:          "NA",
@@ -69,18 +55,12 @@ func ExtractVMSpecInfo(Region string, instanceTypeInfo ecs.InstanceType) irs.VMS
 		gpuInfoList = append(gpuInfoList, gpuInfo)
 	}
 
-	// if !reflect.ValueOf(&instanceTypeInfo.GPUSpec).IsNil() {
-	// 	gpu := strings.Split(instanceTypeInfo.GPUSpec, " ") //"Nvidia Tesla P4"
-	// 	cblogger.Infof("Manufacturer Information Extraction: Original[%s] / Extracted[%s]", instanceTypeInfo.GPUSpec, gpu[0])
-	// 	gpuInfoList[0].Mfr = gpu[0]
-	// }
-
-	//결과에 리전 정보는 없기 때문에 조회한 리전 정보를 전달 받아서 처리함.
+	// The result has no Region, so use the queried Region
 	vmSpecInfo := irs.VMSpecInfo{
 		Region: Region,
 	}
 
-	//VCPU 정보 처리 - Count
+	// vCPU info - Count
 	//if !reflect.ValueOf(&instanceTypeInfo.CpuCoreCount).IsNil() {
 	vCpuInfo.Count = strconv.Itoa(instanceTypeInfo.CpuCoreCount)
 	//}
@@ -93,9 +73,7 @@ func ExtractVMSpecInfo(Region string, instanceTypeInfo ecs.InstanceType) irs.VMS
 	vmSpecInfo.Name = instanceTypeInfo.InstanceTypeId
 	//}
 
-	//if !reflect.ValueOf(&instanceTypeInfo.MemorySize).IsNil() {
-	//vmSpecInfo.Mem = strconv.FormatFloat(instanceTypeInfo.MemorySize, 'f', 0, 64)
-	vmSpecInfo.MemSizeMiB = strconv.FormatFloat(instanceTypeInfo.MemorySize*1024, 'f', 0, 64) // GiB(real)->MiB로 변환
+	vmSpecInfo.MemSizeMiB = strconv.FormatFloat(instanceTypeInfo.MemorySize*1024, 'f', 0, 64) // GiB (real) to MiB
 	//}
 
 	// LocalStorageCapacity: GiB -> GB (1GiB = 1.073741824GB)
@@ -113,12 +91,22 @@ func ExtractVMSpecInfo(Region string, instanceTypeInfo ecs.InstanceType) irs.VMS
 // describeAllInstanceTypes fetches every instance type for a region, following
 // the DescribeInstanceTypes NextToken cursor until it's exhausted.
 func describeAllInstanceTypes(client *ecs.Client, region string) ([]ecs.InstanceType, error) {
+	return describeInstanceTypes(client, region, nil)
+}
+
+// describeInstanceTypes returns the instance types of the region.
+// When names is not empty, only those instance types are requested from the CSP,
+// which is much faster than retrieving all instance types (about 2,000 per region).
+func describeInstanceTypes(client *ecs.Client, region string, names []string) ([]ecs.InstanceType, error) {
 	var allTypes []ecs.InstanceType
 	nextToken := ""
 	for {
 		request := ecs.CreateDescribeInstanceTypesRequest()
 		request.Scheme = "https"
 		request.RegionId = region
+		if len(names) > 0 {
+			request.InstanceTypes = &names
+		}
 		if nextToken != "" {
 			request.NextToken = nextToken
 		}
@@ -193,7 +181,7 @@ func (vmSpecHandler *AlibabaVmSpecHandler) GetVMSpec(Name string) (irs.VMSpecInf
 	}
 
 	callLogStart := call.Start()
-	instanceTypes, err := describeAllInstanceTypes(vmSpecHandler.Client, Region)
+	instanceTypes, err := describeInstanceTypes(vmSpecHandler.Client, Region, []string{Name})
 	callLogInfo.ElapsedTime = call.Elapsed(callLogStart)
 
 	if err != nil {
@@ -212,8 +200,7 @@ func (vmSpecHandler *AlibabaVmSpecHandler) GetVMSpec(Name string) (irs.VMSpecInf
 	}
 
 	var vMSpecInfo irs.VMSpecInfo
-	//인스턴스 타입으로 필터가 안되기 때문에 직접 처리함.
-	//속도를 고려하면 조회 대상을 전체로 설정하지 말고 InstanceTypeFamily을 이용해서 패밀리 그룹을 제한할 수는 있음.
+	// only the requested instance type is retrieved, but match the name again to be safe
 	for _, curInstance := range instanceTypes {
 		cblogger.Debugf("[%s]", curInstance.InstanceTypeId)
 		if Name == curInstance.InstanceTypeId {
@@ -227,7 +214,7 @@ func (vmSpecHandler *AlibabaVmSpecHandler) GetVMSpec(Name string) (irs.VMSpecInf
 	return vMSpecInfo, nil
 }
 
-// Alibaba Cloud의 정보 그대로를 가공 없이 JSON으로 리턴 함.
+// Return Alibaba Cloud's info as JSON without processing.
 func (vmSpecHandler *AlibabaVmSpecHandler) ListOrgVMSpec() (string, error) {
 	Region := vmSpecHandler.Region.Region
 	cblogger.Infof("Start ListOrgVMSpec(Session Region:[%s])", Region)
@@ -281,7 +268,7 @@ func (vmSpecHandler *AlibabaVmSpecHandler) GetOrgVMSpec(Name string) (string, er
 	}
 
 	callLogStart := call.Start()
-	instanceTypes, err := describeAllInstanceTypes(vmSpecHandler.Client, Region)
+	instanceTypes, err := describeInstanceTypes(vmSpecHandler.Client, Region, []string{Name})
 	callLogInfo.ElapsedTime = call.Elapsed(callLogStart)
 
 	if err != nil {
@@ -301,8 +288,7 @@ func (vmSpecHandler *AlibabaVmSpecHandler) GetOrgVMSpec(Name string) (string, er
 
 	var jsonString string
 	var errJson error
-	//인스턴스 타입으로 필터가 안되기 때문에 직접 처리함.
-	//속도를 고려하면 조회 대상을 전체로 설정하지 말고 InstanceTypeFamily을 이용해서 패밀리 그룹을 제한할 수는 있음.
+	// only the requested instance type is retrieved, but match the name again to be safe
 	for _, curInstance := range instanceTypes {
 		cblogger.Debugf("[%s]", curInstance.InstanceTypeId)
 		if Name == curInstance.InstanceTypeId {

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 	// "github.com/davecgh/go-spew/spew"
+	ncloud "github.com/NaverCloudPlatform/ncloud-sdk-go-v2/ncloud"
 	"github.com/NaverCloudPlatform/ncloud-sdk-go-v2/services/vpc"
 
 	cblog "github.com/cloud-barista/cb-log"
@@ -90,44 +91,6 @@ func (vpcHandler *NcpVpcVPCHandler) CreateVPC(vpcReqInfo irs.VPCReqInfo) (irs.VP
 	}
 
 	// $$$ Uses Default NetworkACL of the Created VPC $$$
-	/*
-		// Create NetworkACL
-		netAclReqName := vpcReqName  // vpcReqName : length of 30 from CB-Spider Server
-		// Caution!!
-		// # Only lower case letter(No upper case).
-		// # Length constraints: Minimum length of 3. Maximum length of 30.
-
-		createNetAclReq := vpc.CreateNetworkAclRequest {
-			RegionCode: 		&vpcHandler.RegionInfo.Region,
-			NetworkAclName:     &netAclReqName, // Allows only lowercase letters, numbers or special character "-". Start with an alphabet character.
-			VpcNo: 				vpcResult.VpcList[0].VpcNo,
-		}
-
-		netAclResult, err := vpcHandler.VPCClient.V2Api.CreateNetworkAcl(&createNetAclReq)
-		if err != nil {
-			cblogger.Errorf("Failed to Create the NetworkACL : [%v]", err)
-			LoggingError(callLogInfo, err)
-			return irs.VPCInfo{}, err
-		}
-
-		if *netAclResult.TotalRows < 1 {
-			cblogger.Error("Failed to Create any NetworkACL!!")
-			return irs.VPCInfo{}, errors.New("Failed to Create any NetworkACL!!")
-		} else {
-			cblogger.Infof("Succeeded in Creating the NetworkACL!! : [%s]", netAclReqName)
-		}
-
-		// Create Subnet
-		for _, subnetInfo := range vpcReqInfo.SubnetInfoList {
-			_, err := vpcHandler.CreateSubnet(vpcResult.VpcList[0].VpcNo, netAclResult.NetworkAclList[0].NetworkAclNo, subnetInfo)
-			if err != nil {
-				newErr := fmt.Errorf("Failed to Create New Subnet : [%v]", err)
-				cblogger.Error(newErr.Error())
-				LoggingError(callLogInfo, newErr)
-				return irs.VPCInfo{}, newErr
-			}
-		}
-	*/
 
 	newVpcIID := irs.IID{SystemId: *vpcResult.VpcList[0].VpcNo}
 
@@ -283,23 +246,9 @@ func (vpcHandler *NcpVpcVPCHandler) DeleteVPC(vpcIID irs.IID) (bool, error) {
 	}
 
 
-	// 	nicNo := "5005759"
-	// 	delReq := vserver.DeleteNetworkInterfaceRequest{
-	// 		NetworkInterfaceNo:        &nicNo,
-	// 	}
-	// 	delResult, err := vmHandler.VMClient.V2Api.DeleteNetworkInterface(&delReq)
-	// 	if err != nil {
-	// 		newErr := fmt.Errorf("Failed to Get VM Instance List from NCP VPC!! : [%v]", err)
-	// 		cblogger.Error(newErr.Error())
-	// 		return nil, newErr
-	// 	}
-	// cblogger.Info("\n\n### delResult : ")
-	// spew.Dump(delResult)
-	// cblogger.Info("\n\n")
-
 
 	
-	var lastSubnetNo string
+	var subnetNos []string
 	// Remove All Subnets belonging to the VPC
 	for _, subnet := range subnetInfoList {
 		// Remove the Subnet
@@ -319,21 +268,16 @@ func (vpcHandler *NcpVpcVPCHandler) DeleteVPC(vpcIID irs.IID) (bool, error) {
 		LoggingInfo(callLogInfo, callLogStart)
 		cblogger.Infof("# That subnet [%s] is being removed.", subnet.IId.SystemId)
 
-		lastSubnetNo = subnet.IId.SystemId
+		subnetNos = append(subnetNos, subnet.IId.SystemId)
 	}
-	lastSubentIID := irs.IID{SystemId: lastSubnetNo}
 
-	cblogger.Infof("# Waitting while Deleting All Subnets belonging to the VPC!!")
-	_, delErr := vpcHandler.waitForDeleteSubnet(vpcIID.SystemId, lastSubentIID)
-	if delErr != nil {
-		if strings.Contains(delErr.Error(), "Failed to Get any Subnet Info") {
-			cblogger.Debug(delErr.Error()) // For Termination Completion of a Subnet
-			// return false, err
-		} else {
-			newErr := fmt.Errorf("Failed to Wait for Subnet Deletion : [%v]", err)
-			cblogger.Error(newErr.Error())
-			return false, newErr
-		}
+	// The VPC cannot be deleted until all of its subnets are gone.
+	cblogger.Infof("# Waiting while Deleting All Subnets belonging to the VPC!!")
+	if err := vpcHandler.waitForSubnetsDeleted(vpcIID.SystemId, subnetNos); err != nil {
+		newErr := fmt.Errorf("failed to wait for the subnet deletion: %w", err)
+		cblogger.Error(newErr.Error())
+		LoggingError(callLogInfo, newErr)
+		return false, newErr
 	}
 
 	// Delete the VPC
@@ -344,7 +288,7 @@ func (vpcHandler *NcpVpcVPCHandler) DeleteVPC(vpcIID irs.IID) (bool, error) {
 	}
 	callLogStart := call.Start()
 	_, delVpcErr := vpcHandler.VPCClient.V2Api.DeleteVpc(&delReq)
-	if err != nil {
+	if delVpcErr != nil { // it used to check a stale err, so a failed DeleteVpc was reported as success
 		newErr := fmt.Errorf("Failed to Delete the VPC with the SystemId : [%s] : [%v]", vpcIID.SystemId, delVpcErr)
 		cblogger.Error(newErr.Error())
 		LoggingError(callLogInfo, newErr)
@@ -478,19 +422,15 @@ func (vpcHandler *NcpVpcVPCHandler) RemoveSubnet(vpcIID irs.IID, subnetIID irs.I
 		return false, newErr
 	}
 	LoggingInfo(callLogInfo, callLogStart)
-	cblogger.Infof("# That subnet [%s] is being removed.", *delResult.SubnetList[0].SubnetName)
+	if delResult != nil && len(delResult.SubnetList) > 0 {
+		cblogger.Infof("# That subnet [%s] is being removed.", ncloud.StringValue(delResult.SubnetList[0].SubnetName))
+	}
 
-	cblogger.Infof("# Waitting while Deleting All Subnets belonging to the VPC!!")
-	_, delErr := vpcHandler.waitForDeleteSubnet(vpcIID.SystemId, subnetIID)
-	if delErr != nil {
-		if strings.Contains(delErr.Error(), "Failed to Get any Subnet Info") {
-			cblogger.Debug(delErr.Error()) // For Termination Completion of a Subnet
-			// return false, err
-		} else {
-			newErr := fmt.Errorf("Failed to Wait for Subnet Deletion : [%v]", err)
-			cblogger.Error(newErr.Error())
-			return false, newErr
-		}		
+	if err := vpcHandler.waitForSubnetsDeleted(vpcIID.SystemId, []string{subnetIID.SystemId}); err != nil {
+		newErr := fmt.Errorf("failed to wait for the subnet deletion: %w", err)
+		cblogger.Error(newErr.Error())
+		LoggingError(callLogInfo, newErr)
+		return false, newErr
 	}
 	cblogger.Infof(" Succeeded in Removing the Subnet!! : [%s]", subnetIID.SystemId)
 
@@ -647,7 +587,6 @@ func (vpcHandler *NcpVpcVPCHandler) ListSubnet(vpcNo *string) ([]*irs.SubnetInfo
 	if len(result.SubnetList) < 1 {
 		cblogger.Infof("### The VPC has No Subnet!!")
 	} else {
-		// cblogger.Infof("Succeeded in Getting SubnetList!! : ")
 		for _, subnet := range result.SubnetList { // To Get Subnet info list
 			subnetInfo := vpcHandler.mappingSubnetInfo(subnet)
 			subnetInfoList = append(subnetInfoList, subnetInfo)
@@ -735,28 +674,11 @@ func (vpcHandler *NcpVpcVPCHandler) mappingVpcInfo(vpc *vpc.Vpc) (*irs.VPCInfo, 
 		vpcInfo.SubnetInfoList = subnetInfoList
 	}
 
-	// cblogger.Infof("vpcInfo.SubnetInfoList : ")
-	// spew.Dump(vpcInfo.SubnetInfoList)
-
-	/*
-		// Get the Default NetworkACL of the VPC
-		netAclNo, getNoErr := vpcHandler.getDefaultNetworkAclNo(irs.IID{SystemId: *vpc.VpcNo})
-		if getNoErr != nil {
-			newErr := fmt.Errorf("Failed to Get Network ACL No of the VPC : [%v]", getNoErr)
-			cblogger.Error(newErr.Error())
-			return nil, newErr
-		}
-
-		keyValue := irs.KeyValue{Key: "DefaultNetworkACLNo", Value: *netAclNo}
-		vpcInfo.KeyValueList = append(vpcInfo.KeyValueList, keyValue)
-	*/
-
 	return &vpcInfo, nil
 }
 
 func (vpcHandler *NcpVpcVPCHandler) mappingSubnetInfo(subnet *vpc.Subnet) *irs.SubnetInfo {
 	cblogger.Info("NCP VPC Cloud Driver: called mappingSubnetInfo()!")
-	// spew.Dump(*subnet)
 
 	// Subnet info mapping
 	subnetInfo := irs.SubnetInfo{
@@ -810,56 +732,70 @@ func (vpcHandler *NcpVpcVPCHandler) waitForCreateVPC(vpcIID irs.IID) (string, er
 }
 
 // Waiting for up to 600 seconds until VPC and Network ACL Creation processes are Finished.
-func (vpcHandler *NcpVpcVPCHandler) waitForDeleteSubnet(vpcNo string, subnetIID irs.IID) (string, error) {
-	cblogger.Info("======> As VPC cannot be Deleted Immediately after Subnet Deletion Call, it waits until Subnet Deletion processes are Finished.")
+const (
+	subnetDeleteTimeout   = 10 * time.Minute
+	subnetDeleteInterval  = 5 * time.Second
+	subnetDeleteMaxErrors = 3
+)
 
-	curRetryCnt := 0
-	maxRetryCnt := 600
-
-	subnetList, err := vpcHandler.ListSubnet(&vpcNo)
-	if err != nil {
-		cblogger.Errorf("Failed to Get subnet List : [%v]", err) // Caution!!
-		// return nil   // Caution!!
-	}
-
-	if len(subnetList) > 0 {
-		for {
-			ncpSubnetInfo, getErr := vpcHandler.getNcpSubnetInfo(&subnetIID.SystemId)
-			if getErr != nil {
-				if strings.Contains(getErr.Error(), "Failed to Get any Subnet Info") {
-					cblogger.Debug(getErr.Error()) // For Termination Completion of a Subnet
-					return "", getErr
-				} else {
-					newErr := fmt.Errorf("Failed to Get the Subnet Info : [%v]", getErr)
-					cblogger.Error(newErr.Error())
-					return "", newErr
-				}				
-			} else {
-				cblogger.Infof("Succeeded in Getting the Subnet Info of [%s]", subnetIID.SystemId)
+// waitForSubnetsDeleted waits until none of the given subnets is listed in the VPC.
+func (vpcHandler *NcpVpcVPCHandler) waitForSubnetsDeleted(vpcNo string, subnetNos []string) error {
+	return waitUntilSubnetsGone(subnetNos, subnetDeleteTimeout, subnetDeleteInterval, func() (map[string]string, error) {
+		result, err := vpcHandler.VPCClient.V2Api.GetSubnetList(&vpc.GetSubnetListRequest{
+			RegionCode: &vpcHandler.RegionInfo.Region,
+			VpcNo:      &vpcNo,
+		})
+		if err != nil {
+			return nil, err
+		}
+		statuses := map[string]string{}
+		for _, subnet := range result.SubnetList {
+			if subnet == nil {
+				continue
 			}
+			status := ""
+			if subnet.SubnetStatus != nil {
+				status = ncloud.StringValue(subnet.SubnetStatus.Code)
+			}
+			statuses[ncloud.StringValue(subnet.SubnetNo)] = status
+		}
+		return statuses, nil
+	})
+}
 
-			subnetStatus := *ncpSubnetInfo.SubnetStatus.Code
-			cblogger.Infof("### Subnet Status [%s] : ", subnetStatus)
-
-			if strings.EqualFold(subnetStatus, "TERMTING") || strings.EqualFold(subnetStatus, "CREATING") {
-				curRetryCnt++
-				cblogger.Infof("The Suntnet is still [%s], so wait for a second more before Deleting VPC.", subnetStatus)
-				time.Sleep(time.Second * 3)
-				if curRetryCnt > maxRetryCnt {
-					newErr := fmt.Errorf("Despite waiting for a long time(%d sec), the Subnet status is '%s', so it is forcibly finishied.", maxRetryCnt, subnetStatus)
-					return "", newErr
+// waitUntilSubnetsGone polls list (subnet number -> status) until none of subnetNos is in it.
+// A subnet may still show 'RUN' right after the delete call, so only its absence counts.
+// A few list errors in a row are tolerated.
+func waitUntilSubnetsGone(subnetNos []string, timeout, interval time.Duration, list func() (map[string]string, error)) error {
+	if len(subnetNos) == 0 {
+		return nil
+	}
+	deadline := time.Now().Add(timeout)
+	errCount := 0
+	for {
+		statuses, err := list()
+		if err != nil {
+			errCount++
+			if errCount >= subnetDeleteMaxErrors {
+				return err
+			}
+		} else {
+			errCount = 0
+			var left []string
+			for _, no := range subnetNos {
+				if status, ok := statuses[no]; ok {
+					left = append(left, no+"("+status+")")
 				}
-			} else {
-				cblogger.Infof("The Subnet Deletion processes are Finished.")
-
-				// Wait More
-				time.Sleep(time.Second * 5)
-
-				return subnetStatus, nil
+			}
+			if len(left) == 0 {
+				return nil
+			}
+			cblogger.Infof("Waiting for the subnets to be deleted: %v", left)
+			if time.Now().After(deadline) {
+				return fmt.Errorf("subnets %v are not deleted after %v", left, timeout)
 			}
 		}
-	} else {
-		return "This VPC has No Subnet!!", nil
+		time.Sleep(interval)
 	}
 }
 
@@ -923,9 +859,6 @@ func (vpcHandler *NcpVpcVPCHandler) getSubnetZone(vpcIID irs.IID, subnetIID irs.
 		cblogger.Error(newErr.Error())
 		return "", newErr
 	}
-	//  cblogger.Info("\n\n### vpcInfo : ")
-	//  spew.Dump(vpcInfo)
-	//  cblogger.Info("\n")
 
 	// Get the Zone info of the specified Subnet
 	var subnetZone string

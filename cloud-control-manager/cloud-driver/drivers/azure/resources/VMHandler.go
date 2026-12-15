@@ -226,7 +226,7 @@ func (vmHandler *AzureVMHandler) StartVM(vmReqInfo irs.VMReqInfo) (irs.VMInfo, e
 			return irs.VMInfo{}, errors.New("Failed to Start VM. err = Invalid image")
 		}
 
-		// URN 기반 퍼블릭 이미지 설정
+		// set public image from URN
 		vmOpts.Properties.StorageProfile.ImageReference = &armcompute.ImageReference{
 			Publisher: toStrPtr(imageArr[0]),
 			Offer:     toStrPtr(imageArr[1]),
@@ -884,7 +884,13 @@ func getVmStatus(instanceView armcompute.VirtualMachineInstanceView) irs.VMStatu
 	var powerState, provisioningState string
 
 	for _, stat := range instanceView.Statuses {
+		if stat.Code == nil {
+			continue
+		}
 		statArr := strings.Split(*stat.Code, "/")
+		if len(statArr) < 2 {
+			continue
+		}
 
 		if statArr[0] == "PowerState" {
 			powerState = strings.ToLower(statArr[1])
@@ -912,6 +918,13 @@ func getVmStatus(instanceView armcompute.VirtualMachineInstanceView) irs.VMStatu
 	if provisioningState == "succeeded" && powerState == "stopped" {
 		resultStatus = irs.Suspended
 	}
+	// deallocating/deallocated: stopped and its compute resources released
+	if powerState == "deallocating" && provisioningState != "deleting" {
+		resultStatus = irs.Suspending
+	}
+	if provisioningState == "succeeded" && powerState == "deallocated" {
+		resultStatus = irs.Suspended
+	}
 	if provisioningState == "updating" && powerState == "starting" {
 		resultStatus = irs.Resuming
 	}
@@ -926,6 +939,9 @@ func getVmStatus(instanceView armcompute.VirtualMachineInstanceView) irs.VMStatu
 
 func (vmHandler *AzureVMHandler) cleanDeleteVm(vmIId irs.IID) error {
 	convertedIID, err := ConvertVMIID(vmIId, vmHandler.CredentialInfo, vmHandler.Region)
+	if err != nil {
+		return err
+	}
 	exist, err := CheckExistVM(convertedIID, vmHandler.Region.Region, vmHandler.Client, vmHandler.Ctx)
 	if err != nil {
 		return err
@@ -985,7 +1001,9 @@ func (vmHandler *AzureVMHandler) cleanDeleteVm(vmIId irs.IID) error {
 			CleanTargetResource: cleanResources,
 		})
 		if deperr != nil {
-			return vmDeleteErr
+			// The VM itself is deleted; report the related resources that remain.
+			return fmt.Errorf("the VM %s is deleted, but failed to clean its related resources (NIC: %q, PublicIP: %q, Disk: %q): %w",
+				*vm.Name, cleanResources.NetworkInterfaceName, cleanResources.PublicIPName, cleanResources.VmDiskName, deperr)
 		}
 	}
 	return nil
@@ -1129,7 +1147,7 @@ func (vmHandler *AzureVMHandler) mappingServerInfo(server armcompute.VirtualMach
 	//if server.VirtualMachineProperties.OsProfile.AdminUsername != nil {
 	//	vmInfo.VMUserId = *server.VirtualMachineProperties.OsProfile.AdminUsername
 	//}
-	if server.Properties.OSProfile.AdminPassword != nil {
+	if server.Properties.OSProfile != nil && server.Properties.OSProfile.AdminPassword != nil {
 		vmInfo.VMUserPasswd = *server.Properties.OSProfile.AdminPassword
 	}
 
@@ -1141,15 +1159,18 @@ func (vmHandler *AzureVMHandler) mappingServerInfo(server armcompute.VirtualMach
 		VMClient:       vmHandler.Client,
 		DiskClient:     vmHandler.DiskClient,
 	}
-	diskInfo, _ := diskHandler.GetDisk(irs.IID{NameId: *server.Properties.StorageProfile.OSDisk.Name})
-	vmInfo.VMBootDisk = diskInfo.IId.NameId
-	vmInfo.RootDiskSize = diskInfo.DiskSize
-	vmInfo.RootDiskType = diskInfo.DiskType
+	// OSDisk (or its Name) is absent while the VM is being deleted: skip the boot disk info then
+	if server.Properties.StorageProfile != nil && server.Properties.StorageProfile.OSDisk != nil && server.Properties.StorageProfile.OSDisk.Name != nil {
+		diskInfo, _ := diskHandler.GetDisk(irs.IID{NameId: *server.Properties.StorageProfile.OSDisk.Name})
+		vmInfo.VMBootDisk = diskInfo.IId.NameId
+		vmInfo.RootDiskSize = diskInfo.DiskSize
+		vmInfo.RootDiskType = diskInfo.DiskType
+	}
 
 	// Get StartTime
 	if server.Properties.InstanceView != nil {
 		for _, status := range server.Properties.InstanceView.Statuses {
-			if strings.EqualFold(*status.Code, ProvisioningStateCode) {
+			if status.Code != nil && status.Time != nil && strings.EqualFold(*status.Code, ProvisioningStateCode) {
 				vmInfo.StartTime = status.Time.UTC()
 				break
 			}
@@ -1171,13 +1192,16 @@ func (vmHandler *AzureVMHandler) mappingServerInfo(server armcompute.VirtualMach
 
 	if server.Properties.StorageProfile != nil && server.Properties.StorageProfile.DataDisks != nil && len(server.Properties.StorageProfile.DataDisks) > 0 {
 		dataDisks := server.Properties.StorageProfile.DataDisks
-		dataDiskIIDList := make([]irs.IID, len(dataDisks))
-		for i, dataDisk := range dataDisks {
+		dataDiskIIDList := make([]irs.IID, 0, len(dataDisks))
+		for _, dataDisk := range dataDisks {
+			if dataDisk.ManagedDisk == nil || dataDisk.ManagedDisk.ID == nil { // unmanaged (VHD) disk
+				continue
+			}
 			diskId := *dataDisk.ManagedDisk.ID
-			dataDiskIIDList[i] = irs.IID{
+			dataDiskIIDList = append(dataDiskIIDList, irs.IID{
 				NameId:   GetResourceNameById(diskId),
 				SystemId: diskId,
-			}
+			})
 		}
 		vmInfo.DataDiskIIDs = dataDiskIIDList
 	}
@@ -1284,7 +1308,7 @@ func (vmHandler *AzureVMHandler) mappingScaleSetServerInfo(server armcompute.Vir
 	//if server.VirtualMachineProperties.OsProfile.AdminUsername != nil {
 	//	vmInfo.VMUserId = *server.VirtualMachineProperties.OsProfile.AdminUsername
 	//}
-	if server.Properties.OSProfile.AdminPassword != nil {
+	if server.Properties.OSProfile != nil && server.Properties.OSProfile.AdminPassword != nil {
 		vmInfo.VMUserPasswd = *server.Properties.OSProfile.AdminPassword
 	}
 
@@ -1313,13 +1337,16 @@ func (vmHandler *AzureVMHandler) mappingScaleSetServerInfo(server armcompute.Vir
 
 	if server.Properties.StorageProfile != nil && server.Properties.StorageProfile.DataDisks != nil && len(server.Properties.StorageProfile.DataDisks) > 0 {
 		dataDisks := server.Properties.StorageProfile.DataDisks
-		dataDiskIIDList := make([]irs.IID, len(dataDisks))
-		for i, dataDisk := range dataDisks {
+		dataDiskIIDList := make([]irs.IID, 0, len(dataDisks))
+		for _, dataDisk := range dataDisks {
+			if dataDisk.ManagedDisk == nil || dataDisk.ManagedDisk.ID == nil { // unmanaged (VHD) disk
+				continue
+			}
 			diskId := *dataDisk.ManagedDisk.ID
-			dataDiskIIDList[i] = irs.IID{
+			dataDiskIIDList = append(dataDiskIIDList, irs.IID{
 				NameId:   GetResourceNameById(diskId),
 				SystemId: diskId,
-			}
+			})
 		}
 		vmInfo.DataDiskIIDs = dataDiskIIDList
 	}
@@ -1339,9 +1366,8 @@ func (vmHandler *AzureVMHandler) mappingScaleSetServerInfo(server armcompute.Vir
 	return vmInfo
 }
 
-// VM 생성 시 Public IP 자동 생성 (nested flow 적용)
+// VMHandler auto-creates a Public IP on VM creation (nested flow)
 func CreatePublicIP(vmHandler *AzureVMHandler, vmReqInfo irs.VMReqInfo) (irs.IID, error) {
-	// PublicIP 이름 생성
 	publicIPName := generatePublicIPName(vmReqInfo.IId.NameId)
 
 	// Use Standard SKU by default.
@@ -1405,8 +1431,8 @@ type CleanVMClientSet struct {
 
 // VMCleanRelatedResource
 func (vmHandler *AzureVMHandler) cleanVMRelatedResource(cleanRelatedResource VMCleanRelatedResource) (bool, error) {
-	curRetryCnt := 0
-	maxRetryCnt := 40 // 15sec * 40 = 10min (Total waiting time for deletion of related resources)
+	// Total waiting time for the deletion of the related resources
+	deadline := time.Now().Add(10 * time.Minute)
 
 	networkInterfaceName := cleanRelatedResource.CleanTargetResource.NetworkInterfaceName
 	publicIPId := cleanRelatedResource.CleanTargetResource.PublicIPName
@@ -1439,27 +1465,24 @@ func (vmHandler *AzureVMHandler) cleanVMRelatedResource(cleanRelatedResource VMC
 			Location: toStrPtr(vmHandler.Region.Region),
 		}
 		if vnicExist {
-			for {
-				vnicExist, _ = CheckExistVNic(networkInterfaceName, resourceGroup, vmHandler.NicClient, vmHandler.Ctx)
-				if !vnicExist {
-					break
-				}
-
-				curRetryCnt++
-				time.Sleep(15 * time.Second)
-				if curRetryCnt > maxRetryCnt {
-					createErr := errors.New(fmt.Sprintf("Failed to clean remained vnic ("+networkInterfaceName+"). exceeded maximum retry count %d", maxRetryCnt))
-					cblogger.Warn(createErr.Error())
-				}
-
-				poller, _ := vmHandler.NicClient.BeginCreateOrUpdate(vmHandler.Ctx, resourceGroup, networkInterfaceName, detachOpts, nil)
-				if poller != nil {
-					_, _ = poller.PollUntilDone(vmHandler.Ctx, nil)
-				}
-				poller2, _ := vmHandler.NicClient.BeginDelete(vmHandler.Ctx, resourceGroup, networkInterfaceName, nil)
-				if poller2 != nil {
-					_, _ = poller2.PollUntilDone(vmHandler.Ctx, nil)
-				}
+			err := deleteUntilGone("vnic ("+networkInterfaceName+")", deadline,
+				func() (bool, error) {
+					return CheckExistVNic(networkInterfaceName, resourceGroup, vmHandler.NicClient, vmHandler.Ctx)
+				},
+				func() error {
+					// detach the public IP first, then delete the vnic
+					if poller, err := vmHandler.NicClient.BeginCreateOrUpdate(vmHandler.Ctx, resourceGroup, networkInterfaceName, detachOpts, nil); err == nil {
+						_, _ = poller.PollUntilDone(vmHandler.Ctx, nil)
+					}
+					poller, err := vmHandler.NicClient.BeginDelete(vmHandler.Ctx, resourceGroup, networkInterfaceName, nil)
+					if err != nil {
+						return err
+					}
+					_, err = poller.PollUntilDone(vmHandler.Ctx, nil)
+					return err
+				})
+			if err != nil {
+				return false, err
 			}
 		}
 	}
@@ -1471,23 +1494,20 @@ func (vmHandler *AzureVMHandler) cleanVMRelatedResource(cleanRelatedResource VMC
 			return false, err
 		}
 		if publicIPExist {
-			for {
-				publicIPExist, _ = CheckExistPublicIp(publicIPId, resourceGroup, vmHandler.PublicIPClient, vmHandler.Ctx)
-				if !publicIPExist {
-					break
-				}
-
-				curRetryCnt++
-				time.Sleep(15 * time.Second)
-				if curRetryCnt > maxRetryCnt {
-					createErr := errors.New(fmt.Sprintf("Failed to clean remained public IP ("+publicIPId+"). exceeded maximum retry count %d", maxRetryCnt))
-					cblogger.Warn(createErr.Error())
-				}
-
-				poller, _ := vmHandler.PublicIPClient.BeginDelete(vmHandler.Ctx, resourceGroup, publicIPId, nil)
-				if poller != nil {
-					_, _ = poller.PollUntilDone(vmHandler.Ctx, nil)
-				}
+			err := deleteUntilGone("public IP ("+publicIPId+")", deadline,
+				func() (bool, error) {
+					return CheckExistPublicIp(publicIPId, resourceGroup, vmHandler.PublicIPClient, vmHandler.Ctx)
+				},
+				func() error {
+					poller, err := vmHandler.PublicIPClient.BeginDelete(vmHandler.Ctx, resourceGroup, publicIPId, nil)
+					if err != nil {
+						return err
+					}
+					_, err = poller.PollUntilDone(vmHandler.Ctx, nil)
+					return err
+				})
+			if err != nil {
+				return false, err
 			}
 		}
 	}
@@ -1499,27 +1519,53 @@ func (vmHandler *AzureVMHandler) cleanVMRelatedResource(cleanRelatedResource VMC
 			return false, err
 		}
 		if vmDiskExist {
-			for {
-				vmDiskExist, _ = CheckExistVMDisk(vmDiskId, vmHandler.DiskClient, vmHandler.Ctx)
-				if !vmDiskExist {
-					break
-				}
-
-				curRetryCnt++
-				time.Sleep(15 * time.Second)
-				if curRetryCnt > maxRetryCnt {
-					createErr := errors.New(fmt.Sprintf("Failed to clean remained disk ("+vmDiskId+"). exceeded maximum retry count %d", maxRetryCnt))
-					cblogger.Warn(createErr.Error())
-				}
-
-				poller, _ := vmHandler.DiskClient.BeginDelete(vmHandler.Ctx, resourceGroup, vmDiskId, nil)
-				if poller != nil {
-					_, _ = poller.PollUntilDone(vmHandler.Ctx, nil)
-				}
+			err := deleteUntilGone("disk ("+vmDiskId+")", deadline,
+				func() (bool, error) {
+					return CheckExistVMDisk(vmDiskId, vmHandler.DiskClient, vmHandler.Ctx)
+				},
+				func() error {
+					poller, err := vmHandler.DiskClient.BeginDelete(vmHandler.Ctx, resourceGroup, vmDiskId, nil)
+					if err != nil {
+						return err
+					}
+					_, err = poller.PollUntilDone(vmHandler.Ctx, nil)
+					return err
+				})
+			if err != nil {
+				return false, err
 			}
 		}
 	}
 	return true, nil
+}
+
+// deleteUntilGone deletes a resource and checks again until it no longer exists or the deadline
+// passes. It waits between attempts only while the resource still exists, and returns an error
+// with the last delete or check error when the deadline passes.
+func deleteUntilGone(what string, deadline time.Time, exists func() (bool, error), del func() error) error {
+	const retryInterval = 15 * time.Second
+	var lastErr error
+	for {
+		if err := del(); err != nil {
+			lastErr = err
+		}
+		exist, err := exists()
+		if err == nil && !exist {
+			return nil
+		}
+		if err != nil {
+			lastErr = err
+		}
+		if time.Now().Add(retryInterval).After(deadline) {
+			err := fmt.Errorf("failed to clean remained %s before the deadline", what)
+			if lastErr != nil {
+				err = fmt.Errorf("%v: %w", err, lastErr)
+			}
+			cblogger.Warn(err.Error())
+			return err
+		}
+		time.Sleep(retryInterval)
+	}
 }
 
 func CheckExistPublicIp(publicIPId string, resourceGroup string, client *armnetwork.PublicIPAddressesClient, ctx context.Context) (bool, error) {
@@ -1546,12 +1592,11 @@ func CheckExistPublicIp(publicIPId string, resourceGroup string, client *armnetw
 	return false, nil
 }
 
-// VM 생성 시 VNic 자동 생성 (nested flow 적용)
+// VMHandler auto-creates a VNic on VM creation (nested flow)
 func CreateVNic(vmHandler *AzureVMHandler, vmReqInfo irs.VMReqInfo, publicIPIId irs.IID) (irs.IID, error) {
-	// VNic 이름 생성
 	VNicName := generateVNicName(vmReqInfo.IId.NameId)
-	// 리소스 Id 정보 매핑
-	// Azure의 경우 VNic에 1개의 보안그룹만 할당 가능
+	// map resource Id info
+	// Azure allows only one security group per VNic
 	secGroupId := GetSecGroupIdByName(vmHandler.CredentialInfo, vmHandler.Region, vmReqInfo.SecurityGroupIIDs[0].NameId)
 	resp, err := vmHandler.SubnetClient.Get(vmHandler.Ctx, vmHandler.Region.Region, vmReqInfo.VpcIID.NameId, vmReqInfo.SubnetIID.NameId, nil)
 	if err != nil {
@@ -1685,7 +1730,7 @@ func GetRawVM(vmIID irs.IID, resourceGroup string, client *armcompute.VirtualMac
 		for pager.More() {
 			page, err := pager.NextPage(ctx)
 			if err != nil {
-				return armcompute.VirtualMachine{}, nil
+				return armcompute.VirtualMachine{}, err
 			}
 
 			for _, vm := range page.Value {
@@ -1737,7 +1782,9 @@ func GetRawScaleSetVM(systemID string, subscriptionID string, client *armcompute
 	for pager.More() {
 		page, err := pager.NextPage(ctx)
 		if err != nil {
-			return vm, resourceGroup, nil
+			// return the error: an empty VM with a nil error is dereferenced by the caller
+			// (e.g. the scale set is being deleted)
+			return vm, resourceGroup, err
 		}
 
 		for _, vm := range page.Value {

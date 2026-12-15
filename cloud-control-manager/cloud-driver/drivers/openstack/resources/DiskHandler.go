@@ -16,8 +16,8 @@ import (
 	"github.com/gophercloud/gophercloud/v2"
 	volumes2 "github.com/gophercloud/gophercloud/v2/openstack/blockstorage/v2/volumes"
 	volumes3 "github.com/gophercloud/gophercloud/v2/openstack/blockstorage/v3/volumes"
-	"github.com/gophercloud/gophercloud/v2/openstack/compute/v2/volumeattach"
 	"github.com/gophercloud/gophercloud/v2/openstack/compute/v2/servers"
+	"github.com/gophercloud/gophercloud/v2/openstack/compute/v2/volumeattach"
 )
 
 type OpenstackDiskHandler struct {
@@ -50,6 +50,14 @@ func (diskHandler *OpenstackDiskHandler) CreateDisk(DiskReqInfo irs.DiskInfo) (i
 		return irs.DiskInfo{}, createErr
 	}
 	vol, err := createDisk(DiskReqInfo, diskHandler.VolumeClient)
+	if err != nil {
+		createErr := errors.New(fmt.Sprintf("Failed to Create Disk. err = %s", err.Error()))
+		cblogger.Error(createErr.Error())
+		LoggingError(hiscallInfo, createErr)
+		return irs.DiskInfo{}, createErr
+	}
+	// The create call returns while the volume is still 'creating'; wait until it can be used.
+	vol, err = diskHandler.waitForVolumeAvailable(vol)
 	if err != nil {
 		createErr := errors.New(fmt.Sprintf("Failed to Create Disk. err = %s", err.Error()))
 		cblogger.Error(createErr.Error())
@@ -360,7 +368,11 @@ func deleteDiskV2(diskIID irs.IID, volume2Client *gophercloud.ServiceClient) err
 	if err != nil {
 		return err
 	}
-	return volumes2.Delete(context.TODO(), volume2Client, disk.ID, nil).ExtractErr()
+	err = volumes2.Delete(context.TODO(), volume2Client, disk.ID, nil).ExtractErr()
+	if err != nil {
+		return err
+	}
+	return waitForVolumeDeleted(disk.ID, volume2Client)
 }
 
 func deleteDiskV3(diskIID irs.IID, volume3Client *gophercloud.ServiceClient) error {
@@ -368,7 +380,11 @@ func deleteDiskV3(diskIID irs.IID, volume3Client *gophercloud.ServiceClient) err
 	if err != nil {
 		return err
 	}
-	return volumes3.Delete(context.TODO(), volume3Client, disk.ID, nil).ExtractErr()
+	err = volumes3.Delete(context.TODO(), volume3Client, disk.ID, nil).ExtractErr()
+	if err != nil {
+		return err
+	}
+	return waitForVolumeDeleted(disk.ID, volume3Client)
 }
 
 func deleteDisk(diskIID irs.IID, volumeClient *gophercloud.ServiceClient) error {
@@ -700,7 +716,9 @@ type volumeWithError struct {
 }
 
 func attachWithCtx(ctx context.Context, volume volumes3.Volume, ownerRawVMID string, computeClient *gophercloud.ServiceClient, volumeClient *gophercloud.ServiceClient) (volumes3.Volume, error) {
-	done := make(chan volumeWithError)
+	// Buffered so that the goroutine can always send its single result and
+	// exit, even when the caller has already returned on ctx.Done().
+	done := make(chan volumeWithError, 1)
 	go func() {
 		volumeAttachOpt := volumeattach.CreateOpts{
 			VolumeID: volume.ID,
@@ -710,6 +728,7 @@ func attachWithCtx(ctx context.Context, volume volumes3.Volume, ownerRawVMID str
 			done <- volumeWithError{
 				volumes3.Volume{}, err,
 			}
+			return
 		}
 		curRetryCnt := 0
 		maxRetryCnt := 20
@@ -719,14 +738,14 @@ func attachWithCtx(ctx context.Context, volume volumes3.Volume, ownerRawVMID str
 				done <- volumeWithError{
 					volumes3.Volume{}, err,
 				}
-				break
+				return
 			}
 			switch strings.ToLower(newDisk.Status) {
 			case "in-use":
 				done <- volumeWithError{
-					volumes3.Volume{}, err,
+					newDisk, nil,
 				}
-				break
+				return
 			default:
 				curRetryCnt++
 				time.Sleep(1 * time.Second)
@@ -734,7 +753,7 @@ func attachWithCtx(ctx context.Context, volume volumes3.Volume, ownerRawVMID str
 					done <- volumeWithError{
 						volumes3.Volume{}, errors.New(fmt.Sprintf("attaching failed. exceeded maximum retry count %d", maxRetryCnt)),
 					}
-					break
+					return
 				}
 			}
 		}
@@ -798,34 +817,80 @@ func detachDisk(diskIID irs.IID, ownerVMIID irs.IID, computeClient *gophercloud.
 	if detachmentVolumeId == "" {
 		return errors.New("not exist Disk Attached VM")
 	}
-	//볼륨 아이디..
 	err = volumeattach.Delete(context.TODO(), computeClient, ownerRawVM.ID, detachmentVolumeId).ExtractErr()
 	if err != nil {
 		return err
 	}
-	curRetryCnt := 0
-	maxRetryCnt := 20
-	for {
-		newDisk, err := getRawDisk(diskIID, volumeClient)
+	// The detach is asynchronous: the volume may still be in-use right after the
+	// request, then detaching, then available.
+	err = pollUntil(diskDetachTimeout, diskPollInterval, pollMaxConsecutiveErrors, func() (bool, error) {
+		newDisk, err := getRawDisk(irs.IID{SystemId: disk.ID}, volumeClient)
 		if err != nil {
-			return err
+			return false, err
 		}
-		// status (“available”, “error”, “creating”, “reserved”, “deleting”, “in-use”, “attaching”, “detaching”, “error_deleting” or “maintenance”)
-		switch strings.ToLower(newDisk.Status) {
-		case "available":
-			return nil
-		case "detaching":
-			{
-				curRetryCnt++
-				time.Sleep(1 * time.Second)
-				if curRetryCnt > maxRetryCnt {
-					return errors.New(fmt.Sprintf("detaching failed. exceeded maximum retry count %d", maxRetryCnt))
-				}
-			}
-		default:
-			return errors.New("detaching failed")
-		}
+		return diskDetachProbeResult(newDisk.Status)
+	})
+	if err != nil {
+		return fmt.Errorf("detaching failed: %w", err)
 	}
+	return nil
+}
+
+// Bounds of the disk waits.
+const (
+	diskDetachTimeout = 5 * time.Minute
+	diskDeleteTimeout = 5 * time.Minute
+	diskPollInterval  = 3 * time.Second
+)
+
+// diskDetachProbeResult maps a Cinder volume status to a pollUntil result for a
+// wait until the volume is detached. Status values: available, error, creating,
+// reserved, deleting, in-use, attaching, detaching, error_deleting,
+// error_detaching, maintenance, ...
+func diskDetachProbeResult(status string) (bool, error) {
+	switch strings.ToLower(status) {
+	case "available":
+		return true, nil
+	case "in-use", "detaching":
+		return false, nil
+	case "error", "error_detaching", "error_deleting", "deleting":
+		return false, stopPolling(fmt.Errorf("unexpected volume status %s while detaching", status))
+	}
+	return false, nil
+}
+
+// diskDeleteProbeResult maps the result of a volume GET to a pollUntil result
+// for a wait until the volume is gone: 404 means gone, error_deleting is a
+// terminal failure.
+func diskDeleteProbeResult(status string, err error) (bool, error) {
+	if err != nil {
+		if isNotFoundErr(err) {
+			return true, nil
+		}
+		return false, err
+	}
+	switch strings.ToLower(status) {
+	case "deleted":
+		return true, nil
+	case "error_deleting":
+		return false, stopPolling(errors.New("volume status is error_deleting"))
+	}
+	return false, nil
+}
+
+// waitForVolumeDeleted waits until the volume is gone (404).
+func waitForVolumeDeleted(volumeID string, volumeClient *gophercloud.ServiceClient) error {
+	err := pollUntil(diskDeleteTimeout, diskPollInterval, pollMaxConsecutiveErrors, func() (bool, error) {
+		vol, err := getRawDisk(irs.IID{SystemId: volumeID}, volumeClient)
+		if err != nil {
+			return diskDeleteProbeResult("", err)
+		}
+		return diskDeleteProbeResult(vol.Status, nil)
+	})
+	if err != nil {
+		return fmt.Errorf("failed to wait for volume %s to be deleted: %w", volumeID, err)
+	}
+	return nil
 }
 
 func changeDiskSize(diskIID irs.IID, diskSize string, volumeClient *gophercloud.ServiceClient) error {
@@ -889,4 +954,23 @@ func (diskHandler *OpenstackDiskHandler) ListIID() ([]*irs.IID, error) {
 	LoggingInfo(hiscallInfo, start)
 
 	return iidList, nil
+}
+
+// waitForVolumeAvailable waits until a just-created volume leaves 'creating'.
+// It returns an error if the volume ends up in an error state.
+func (diskHandler *OpenstackDiskHandler) waitForVolumeAvailable(vol volumes3.Volume) (volumes3.Volume, error) {
+	for i := 0; i < 90; i++ {
+		switch strings.ToLower(vol.Status) {
+		case "available":
+			return vol, nil
+		case "error":
+			return vol, fmt.Errorf("the volume [%s] is in 'error' status", vol.ID)
+		}
+		time.Sleep(2 * time.Second)
+		cur, err := getRawDisk(irs.IID{SystemId: vol.ID}, diskHandler.VolumeClient)
+		if err == nil {
+			vol = cur
+		}
+	}
+	return vol, fmt.Errorf("the volume [%s] did not become 'available' (status: %s)", vol.ID, vol.Status)
 }

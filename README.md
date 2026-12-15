@@ -19,6 +19,7 @@
 * CB-Spider is a sub-framework of the [Cloud-Barista](https://github.com/cloud-barista) Multi-Cloud Platform. 
 * CB-Spider provides a **single unified API** for multi-cloud infrastructure control.
 * CB-Spider enables write once, run on any cloud.
+* [SpiderLib](./spiderlib/README.md) (experimental) provides CB-Spider's drivers as a Go library: no server, no MetaDB, CSP state as-is.
 
 <br>
 
@@ -55,7 +56,7 @@ If you encounter any difficulties while using Cloud-Barista, please let us know.
 | Tencent       | O             | O                   | O             | O              | O                   | O                 | O               | O              | O    | O   | O       | O           | O        | O | NA |
 | IBM           | O             | O                  | O             | O              | O                   | O                 | O               | O              | O    | O   | O       | O        | O        | O | NA |
 | OpenStack     | NA             | O                   | O             | O              | O                   | O                 | O               | O              | O    | O   | O       | TBD           | O        | O | O |
-| NCP           | O            | O                   | O             | O              | O                   | O                 | O               | O              | O    | O   | O       | https://github.com/cloud-barista/cb-spider/issues/1607           | O        | O | NA |
+| NCP           | O            | O                   | O             | O              | O                   | O                 | O               | O              | O    | O   | O       | O           | O        | O | NA |
 | NHN           | NA             | O                   | O             | O              | O                 | O                 | O               | O<br>(Note1)   | O    | O    | O     | O           | O        | O | O |
 | KT            | NA             | O                   | O             | O              | O<br>(Type1)       | O                 | O               | O              | O    | O   | O<br>(Note2)| TBD  | O        | NA | NA |
 | KT Classic    | NA             | O                   | O             | O              | O<br>(Type2)       | O                 | O               | O              | O    | O   | O       | NA          | -        | NA | NA |
@@ -153,6 +154,10 @@ We welcome contributions! Please read [CONTRIBUTING.md](https://github.com/cloud
 
 - **Issues:** [GitHub Issues](https://github.com/cloud-barista/cb-spider/issues)
 - **Pull Requests:** [GitHub Pull Requests](https://github.com/cloud-barista/cb-spider/pulls)
+- **Code of Conduct:** CB-Spider adopts the [CNCF Code of Conduct](./CODE_OF_CONDUCT.md)
+- **Maintainers:** See [MAINTAINERS.md](./MAINTAINERS.md)
+- **Security Policy:** Report vulnerabilities privately via [SECURITY.md](./SECURITY.md)
+- **Project Website (CB-Tumblebug & CB-Spider):** [https://cloud-barista.github.io/cb-tumblebug/](https://cloud-barista.github.io/cb-tumblebug/)
 
 ---
 
